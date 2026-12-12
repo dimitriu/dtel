@@ -60,8 +60,8 @@ func Create(dir string) (*Writer, error) {
 	return &Writer{dir: dir, files: make(map[string]*file), encoder: enc}, nil
 }
 
-func (w *Writer) open(sig string) (*file, error) {
-	base := filepath.Join(w.dir, sig+"s")
+func (w *Writer) open(signal string) (*file, error) {
+	base := filepath.Join(w.dir, signal+"s")
 	flags := os.O_CREATE | os.O_EXCL | os.O_WRONLY
 	data, err := os.OpenFile(base+".ndjson.zst", flags, 0600)
 	if err != nil {
@@ -73,7 +73,7 @@ func (w *Writer) open(sig string) (*file, error) {
 		return nil, err
 	}
 	f := &file{digest: sha256.New(), data: data, index: idx}
-	w.files[sig] = f
+	w.files[signal] = f
 	return f, nil
 }
 
@@ -147,8 +147,8 @@ func (w *Writer) Close() error {
 		return err
 	}
 	manifest := map[string]seal{}
-	for sig, f := range w.files {
-		manifest[sig] = seal{int64(f.offset), fmt.Sprintf("%x", f.digest.Sum(nil))}
+	for signal, f := range w.files {
+		manifest[signal] = seal{int64(f.offset), fmt.Sprintf("%x", f.digest.Sum(nil))}
 	}
 	b, err := json.Marshal(manifest)
 	if err != nil {

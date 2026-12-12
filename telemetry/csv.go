@@ -28,6 +28,15 @@ func (c *CSV) Append(r Record) error {
 		return err
 	}
 	for i, key := range c.fields {
+		// Project the parsed names consistently across old and new archives.
+		switch key {
+		case "signal", "sig":
+			c.row[i] = r.Signal
+			continue
+		case "service", "svc":
+			c.row[i] = r.Service
+			continue
+		}
 		v := obj[key]
 		switch {
 		case len(v) == 0 || string(v) == "null":

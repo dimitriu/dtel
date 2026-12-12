@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,56 +15,106 @@ import (
 	"dtel/telemetry"
 )
 
-const usage = `usage: dtel [options] PATTERN
-       dtel [options] slice [FILE | -]
-       dtel [options] csv --fields LIST [FILE | -]
-       dtel [options] write [FILE | -]
-       dtel [--debug] [--store ROOT] [--] PROGRAM [ARG ...]
+const usage = `dtel — Disposable telemetry
 
-A bare pattern searches the store using a Go regexp on each NDJSON line.
-Use -f - for stdin. Use (?i) for case-insensitive matches.
+Usage
+  dtel [CAPTURE OPTIONS] -- PROGRAM [ARG ...]
+  dtel [OPTIONS] [PATTERN]
+  dtel mark [--trace ID] [--traceparent] NAME
+  dtel submit --endpoint URL DIR
+  dtel [OPTIONS] report [DIR]
+  dtel [OPTIONS] compact [--follow] [FILE | -]
+  dtel [OPTIONS] slice [FILE | -]
+  dtel [OPTIONS] csv --fields LIST [FILE | -]
+  dtel [OPTIONS] write [--format FORMAT] [FILE | -]
 
-Explicit command-line arguments override environment variables.
-Each option uses DTEL_<NAME>, e.g. --limit overrides DTEL_LIMIT.
-The store defaults to $TMPDIR or /tmp. Capture and write always create
-<store>/<run-id> and print its path to stderr. Use -f for a specific run.
+Commands
+  -- PROGRAM [ARG ...]  Run PROGRAM with its arguments and capture OTLP.
+                        Paths starting with /, ./ or ../ can omit --.
+  PATTERN               Search NDJSON lines with a Go regular expression.
+                        Omit the pattern to select by filters or inputs.
+  mark                  Record a named boundary inside the current run.
+  submit                Replay one retained run to an OTLP/HTTP collector.
+  report                Print saved run reports as NDJSON.
+  compact               Summarize selected records as JSON.
+  slice                 Print matching records as NDJSON.
+  csv                   Print selected fields as CSV with a header.
+  write                 Import matching records into a new run.
 
-Global options (also accepted immediately after a built-in command)
-  -f, --input PATH   file, run directory, or - for stdin. Repeat in order.
-  --store ROOT       archive root for new runs and archive discovery
-  --debug            print execution and input diagnostics to stderr
-  -h, --help         print this help
+Options
+  --preserve-otlp       Retain original protobuf bodies for later submission.
+  --hooks DIR           Run trusted pre-start, after-start and after-exit files.
+  --hook-timeout TIME   Per hook wait or drain timeout (default 5s).
+  --report-file PATH    Copy the final report to a new file (capture/write).
+  --store ROOT          Directory for new runs and searches (default /tmp).
+  --debug               Print diagnostics to stderr. Use --debug=false to
+                        override DTEL_DEBUG=true.
+  --version             Print the build version.
+  -h, --help            Print this help and exit.
 
-Record filters
-  --sig LIST         comma-separated log,span,metric
-  --svc NAME         exact service
-  --trace ID         32-digit hexadecimal trace ID
-  --from TIME        inclusive RFC3339 timestamp
-  --to TIME          exclusive RFC3339 timestamp
-  --limit N          maximum matches across all inputs (0 = all)
-  --regexp PATTERN   explicit pattern, also usable on slice, csv and write
+Inputs and filters for search, slice, csv and write
+  --run-id ID           Select a run by its full ID within the store.
+  -f, --input PATH      Run directory, NDJSON file, Zstd file or - for stdin.
+                        Repeat to read multiple inputs in order.
+  --signal LIST         Comma-separated signals from log, span and metric.
+  --service NAME        Match an exact service name.
+  --trace ID            Match a 32-digit hexadecimal trace ID.
+  --from TIME           Include records at or after TIME.
+  --to TIME             Exclude records at or after TIME.
+  --limit N             Stop after N matches across all inputs (0 = all).
+  --regexp PATTERN      Match a Go regexp, even if it looks like a command,
+                        flag or path. Use (?i) for case-insensitive matches.
 
-DTEL_INPUT is a colon-separated list. Explicit inputs replace the list.
-slice and csv use the current run, configured store or stdin. write defaults
-to stdin. Boolean defaults such as DTEL_DEBUG=true accept --debug=false.
-Use dtel -- PROGRAM to force execution. Program arguments pass through.
-Paths starting with /, ./ or ../ run directly. For patterns that look like
-commands, flags or paths, use --regexp PATTERN.
+Command options
+  --traceparent         Print the marker context for a downstream request.
+  --endpoint URL        Collector base URL for submit.
+  --follow              After slice or compact, read new frames until seal.
+  --idle-timeout TIME   Fail after no frames for TIME (default 5m).
+  --fields LIST         Required for csv. List top-level fields in order,
+                        separated by commas. Missing or null values are blank.
+  --format FORMAT       For write, choose ndjson (default) or otlp-json.
+                        Each OTLP input holds one request up to 4 MiB.
 
-Examples:
-  dtel 'ERROR'
-  dtel -f run --sig log '(?i)timeout|refused'
-  dtel -f a.ndjson -f b.ndjson.zst --limit 10 'timeout'
-  dtel --debug --store runs ./integration.sh
-  dtel -f run slice --sig span | dtel -f - csv --fields ts,svc,name
+Arguments and defaults
+  Place options before the pattern or file. Common options can go on
+  either side of slice, csv or write. Put --fields after csv and --format
+  after write. For non-boolean values, use --name VALUE or --name=VALUE.
+  TIME is an RFC3339 timestamp or a duration ago, such as 10m or 1h30m.
+  All filters apply together. Searches default to all runs in the store.
+  Only write can combine --store with an input path.
+  Without inputs, slice and csv use the current run (DTEL_DIR), a configured
+  store or stdin, in that order. Explicit --store wins. Write reads stdin.
+  Long options map to uppercase variables, e.g. DTEL_SIGNAL and DTEL_SERVICE.
+  Arguments override defaults. Inputs replace the colon-separated DTEL_INPUT
+  list. A pattern overrides DTEL_REGEXP.
+
+Exit status
+  A failed program keeps its exit status. dtel errors return 2.
+  A successful search returns 0 even when nothing matches.
+
+Examples
+  dtel -- ./integration.sh
+  dtel --service checkout --limit 10 '(?i)timeout'
+  dtel --signal metric --from 10m
+  dtel -f run csv --signal span --fields service,name,duration_ns
 `
 
 type options struct {
-	command, store, fields     string
-	inputs, program            []string
-	query                      telemetry.Query
-	debug, help, explicitStore bool
-	stderr                     io.Writer
+	marker, runID                  string
+	traceparent                    bool
+	showVersion                    bool
+	endpoint                       string
+	preserve                       bool
+	follow                         bool
+	idle                           time.Duration
+	hooks                          string
+	hookTimeout                    time.Duration
+	reportFile                     string
+	command, store, fields, format string
+	inputs, program                []string
+	query                          telemetry.Query
+	debug, help, explicitStore     bool
+	stderr                         io.Writer
 }
 
 func (o *options) debugf(format string, args ...any) {
@@ -75,7 +126,7 @@ func (o *options) debugf(format string, args ...any) {
 // Only parse a second set of flags for a known built-in. In particular,
 // never interpret a program's own --store, --help or --debug flags.
 func (o *options) parse(args []string) error {
-	var sigs, from, to string
+	var signals, from, to string
 	q := &o.query
 	fs := flag.NewFlagSet("dtel", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -86,6 +137,7 @@ func (o *options) parse(args []string) error {
 		o.inputs = append(o.inputs, path)
 		return nil
 	}
+	fs.StringVar(&o.runID, "run-id", "", "run ID within the store")
 	fs.Func("input", "input path", add)
 	fs.Func("f", "input path", add)
 	fs.Func("store", "archive root", func(store string) error {
@@ -95,11 +147,16 @@ func (o *options) parse(args []string) error {
 		o.store = store
 		return nil
 	})
+	fs.BoolVar(&o.preserve, "preserve-otlp", false, "retain original requests")
+	fs.StringVar(&o.hooks, "hooks", "", "trusted hooks directory")
+	fs.DurationVar(&o.hookTimeout, "hook-timeout", 5*time.Second, "hook timeout")
+	fs.StringVar(&o.reportFile, "report-file", "", "new report path")
 	fs.BoolVar(&o.debug, "debug", false, "diagnostics")
+	fs.BoolVar(&o.showVersion, "version", false, "build version")
 	fs.BoolVar(&o.help, "help", false, "show help")
 	fs.BoolVar(&o.help, "h", false, "show help")
-	fs.StringVar(&sigs, "sig", "", "signals")
-	fs.StringVar(&q.Service, "svc", "", "service")
+	fs.StringVar(&signals, "signal", "", "signals")
+	fs.StringVar(&q.Service, "service", "", "service")
 	fs.StringVar(&q.TraceID, "trace", "", "trace ID")
 	fs.StringVar(&from, "from", "", "lower bound")
 	fs.StringVar(&to, "to", "", "upper bound")
@@ -116,7 +173,7 @@ func (o *options) parse(args []string) error {
 		return nil
 	}
 	fs.Func("regexp", "pattern", setPattern)
-	if err := fs.Parse(args); err != nil || o.help {
+	if err := fs.Parse(args); err != nil || o.help || o.showVersion {
 		return err
 	}
 	rest := fs.Args()
@@ -127,13 +184,33 @@ func (o *options) parse(args []string) error {
 		return errors.New("expected a program after --")
 	case len(rest) == 0:
 		o.command = "match"
-	case !forced && (rest[0] == "slice" || rest[0] == "csv" || rest[0] == "write"):
+	case !forced && (rest[0] == "mark" || rest[0] == "submit" || rest[0] == "compact" || rest[0] == "report" || rest[0] == "slice" || rest[0] == "csv" || rest[0] == "write"):
 		o.command = rest[0]
+		if o.command == "mark" {
+			fs.BoolVar(&o.traceparent, "traceparent", false, "print trace context")
+		}
+		if o.command == "submit" {
+			fs.StringVar(&o.endpoint, "endpoint", "", "collector base URL")
+		}
+		if o.command == "slice" || o.command == "compact" {
+			fs.BoolVar(&o.follow, "follow", false, "follow a live run")
+			fs.DurationVar(&o.idle, "idle-timeout", 5*time.Minute, "maximum idle time")
+		}
+		if o.command == "write" {
+			fs.StringVar(&o.format, "format", "ndjson", "input format")
+		}
 		if o.command == "csv" {
 			fs.StringVar(&o.fields, "fields", "", "CSV fields")
 		}
-		if err := fs.Parse(rest[1:]); err != nil || o.help {
+		if err := fs.Parse(rest[1:]); err != nil || o.help || o.showVersion {
 			return err
+		}
+		if o.command == "mark" {
+			if fs.NArg() != 1 || fs.Arg(0) == "" {
+				return errors.New("mark requires a name")
+			}
+			o.marker = fs.Arg(0)
+			break
 		}
 		if fs.NArg() > 1 || (fs.NArg() > 0 && len(o.inputs) > 0) {
 			return errors.New("use repeated -f to select multiple inputs")
@@ -149,39 +226,78 @@ func (o *options) parse(args []string) error {
 			return err
 		}
 	default:
-		var invalid string
-		fs.Visit(func(f *flag.Flag) {
-			if !wrapperOption(f.Name) {
-				invalid = f.Name
-			}
-		})
-		if invalid != "" {
-			return fmt.Errorf("-%s cannot be used to wrap a program", invalid)
-		}
 		o.program = rest
+	}
+	var invalid string
+	fs.Visit(func(f *flag.Flag) {
+		if !o.accepts(f.Name) {
+			invalid = f.Name
+		}
+	})
+	if invalid != "" {
+		return fmt.Errorf("--%s cannot be used with this command", invalid)
+	}
+	if o.runID != "" && len(o.inputs) > 0 {
+		return errors.New("choose --run-id or input paths")
+	}
+	if o.command == "submit" && (len(o.inputs) != 1 || o.inputs[0] == "-") {
+		return errors.New("submit requires one explicit run directory")
 	}
 	o.explicitStore = o.store != ""
 	if o.command != "write" && o.explicitStore && len(o.inputs) > 0 {
 		return errors.New("choose --store or input paths")
 	}
-	if err := o.environment(fs); err != nil || o.help || len(o.program) > 0 {
+	if err := o.environment(fs); err != nil || o.help || o.showVersion {
 		return err
 	}
-	if o.command == "match" && q.Match == nil {
+	if len(o.program) > 0 {
+		if o.hookTimeout <= 0 {
+			return errors.New("expected positive --hook-timeout")
+		}
+		if o.hooks != "" {
+			var err error
+			o.hooks, err = filepath.Abs(o.hooks)
+			if err != nil {
+				return err
+			}
+			if info, err := os.Stat(o.hooks); err != nil || !info.IsDir() {
+				return fmt.Errorf("invalid hooks directory %s", o.hooks)
+			}
+		}
+		return nil
+	}
+	if o.runID != "" {
+		if len(o.runID) != 32 {
+			return errors.New("expected a 32-digit hexadecimal run ID")
+		}
+		if _, err := hex.DecodeString(o.runID); err != nil {
+			return err
+		}
+		root := o.store
+		if root == "" {
+			root = defaultStore
+		}
+		o.inputs = []string{filepath.Join(root, strings.ToLower(o.runID))}
+	}
+	if o.command == "match" && q.Match == nil && signals == "" && q.Service == "" && q.TraceID == "" && from == "" && to == "" && q.Limit == 0 && len(o.inputs) == 0 {
 		return errors.New(strings.TrimSpace(usage))
+	}
+	if o.command == "write" && o.format != "ndjson" && o.format != "otlp-json" {
+		return errors.New("expected --format ndjson or otlp-json")
 	}
 	if o.command == "csv" && o.fields == "" {
 		return errors.New("csv requires --fields")
 	}
-	if sigs != "" {
-		q.Signals = strings.Split(sigs, ",")
+	if signals != "" {
+		q.Signals = strings.Split(signals, ",")
 	}
 	q.TraceID = strings.ToLower(q.TraceID)
+	now := time.Now()
 	var err error
-	if q.From, err = bound(from); err != nil {
+	if q.From, err = bound(from, now); err != nil {
 		return err
 	}
-	if q.To, err = bound(to); err != nil {
+	if q.To, err = bound(to, now); err != nil {
 		return err
 	}
 	return q.Validate()
@@ -191,13 +307,17 @@ func programPath(name string) bool {
 	return strings.HasPrefix(name, "/") || strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../")
 }
 
-func bound(s string) (*int64, error) {
+func bound(s string, now time.Time) (*int64, error) {
 	if s == "" {
 		return nil, nil
 	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
-		return nil, err
+		d, parseErr := time.ParseDuration(s)
+		if parseErr != nil || d < 0 {
+			return nil, fmt.Errorf("expected RFC3339 time or nonnegative duration, got %q", s)
+		}
+		t = now.Add(-d)
 	}
 	ns := t.UnixNano()
 	if !time.Unix(0, ns).Equal(t) {
@@ -206,12 +326,28 @@ func bound(s string) (*int64, error) {
 	return &ns, nil
 }
 
-func wrapperOption(name string) bool {
+// Keep flag validation and environment defaults on the same command rules.
+func (o *options) accepts(name string) bool {
 	switch name {
-	case "store", "debug", "help", "h":
+	case "debug", "help", "h", "version":
 		return true
+	case "preserve-otlp", "hooks", "hook-timeout":
+		return o.command == ""
+	case "report-file":
+		return o.command == "" || o.command == "write"
+	case "store":
+		return o.command != "mark" && o.command != "submit"
+	case "input", "f":
+		return o.command != "" && o.command != "mark"
+	case "run-id":
+		return o.command == "match" || o.command == "report" || o.command == "slice" || o.command == "csv" || o.command == "compact"
+	case "endpoint", "format", "fields", "follow", "idle-timeout", "traceparent":
+		return true // registered only on their command
 	}
-	return false
+	if o.command == "mark" {
+		return name == "trace"
+	}
+	return o.command != "" && o.command != "report" && o.command != "submit"
 }
 
 // Apply defaults after parsing both flag positions. Explicit false, zero,
@@ -228,16 +364,19 @@ func (o *options) environment(fs *flag.FlagSet) error {
 		if err != nil || explicit[name] || name == "h" || name == "f" {
 			return
 		}
-		if len(o.program) > 0 && !wrapperOption(name) {
+		if !o.accepts(name) {
 			return
 		}
-		key := "DTEL_" + strings.ToUpper(name)
+		if name == "run-id" && (len(o.inputs) > 0 || o.explicitStore) {
+			return
+		}
+		key := "DTEL_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
 		v := os.Getenv(key)
 		if v == "" {
 			return
 		}
 		if name == "input" {
-			if len(o.inputs) > 0 || (o.explicitStore && o.command != "write") {
+			if o.runID != "" || len(o.inputs) > 0 || (o.explicitStore && o.command != "write") {
 				return
 			}
 			for _, path := range filepath.SplitList(v) {

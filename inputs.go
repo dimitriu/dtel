@@ -11,8 +11,11 @@ import (
 	"strings"
 	"syscall"
 
+	"dtel/internal/otlp"
 	"dtel/telemetry"
 )
+
+const defaultStore = "/tmp"
 
 func (o *options) sources() ([]string, error) {
 	switch {
@@ -21,11 +24,11 @@ func (o *options) sources() ([]string, error) {
 	case o.command == "write":
 		return []string{"-"}, nil
 	case o.explicitStore || o.command == "match":
-		return archives(o.store)
+		return archives(o.store, o.command == "report")
 	case os.Getenv("DTEL_DIR") != "":
 		return []string{os.Getenv("DTEL_DIR")}, nil
-	case o.store != "":
-		return archives(o.store)
+	case o.store != "" || o.command == "report":
+		return archives(o.store, o.command == "report")
 	default:
 		return []string{"-"}, nil
 	}
@@ -33,11 +36,11 @@ func (o *options) sources() ([]string, error) {
 
 // ReadDir returns lexical order. The temporary directory may be shared
 // with other users. Only consider our own generated run directories there.
-func archives(store string) ([]string, error) {
-	temporary := store == ""
-	if temporary {
-		store = os.TempDir()
+func archives(store string, reportsOnly bool) ([]string, error) {
+	if store == "" {
+		store = defaultStore
 	}
+	temporary := filepath.Clean(store) == defaultStore
 	entries, err := os.ReadDir(store)
 	if err != nil {
 		return nil, err
@@ -47,7 +50,7 @@ func archives(store string) ([]string, error) {
 		name := entry.Name()
 		path := filepath.Join(store, name)
 		if !entry.IsDir() {
-			if !temporary && entry.Type().IsRegular() && (strings.HasSuffix(name, ".ndjson.zst") || strings.HasSuffix(name, ".ndjson")) {
+			if !reportsOnly && !temporary && entry.Type().IsRegular() && (strings.HasSuffix(name, ".ndjson.zst") || strings.HasSuffix(name, ".ndjson")) {
 				paths = append(paths, path)
 			}
 			continue
@@ -60,6 +63,9 @@ func archives(store string) ([]string, error) {
 				continue
 			}
 			info, err := entry.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -69,7 +75,11 @@ func archives(store string) ([]string, error) {
 		}
 		// Avoid descending into unrelated directories, or scanning both
 		// the archive and its signal files.
-		for _, file := range []string{"manifest.json", "logs.idx", "spans.idx", "metrics.idx"} {
+		files := []string{"manifest.json", "logs.idx", "spans.idx", "metrics.idx"}
+		if reportsOnly {
+			files = []string{"report.json"}
+		}
+		for _, file := range files {
 			info, err := os.Lstat(filepath.Join(path, file))
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -96,7 +106,7 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 		}
 		o.debugf("reading %q", path)
 		count := 0
-		err := scanPath(ctx, path, in, q, func(r telemetry.Record) error {
+		err := o.scanPath(ctx, path, in, q, func(r telemetry.Record) error {
 			count++
 			return yield(r)
 		})
@@ -119,21 +129,48 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 	return incomplete
 }
 
-func scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) error {
-	if path == "-" {
+func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) error {
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if o.format == "otlp-json" {
+				return errors.New("expected an OTLP JSON file")
+			}
+			return telemetry.ScanDir(ctx, path, q, yield)
+		}
+		in = f
+	}
+	if o.format != "otlp-json" {
 		return telemetry.Scan(ctx, in, q, yield)
 	}
-	info, err := os.Stat(path)
+	records, err := otlp.ReadJSON(in)
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		return telemetry.ScanDir(ctx, path, q, yield)
+	for _, r := range records {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !q.Matches(r) {
+			continue
+		}
+		if err := yield(r); err != nil {
+			return err
+		}
+		if q.Limit > 0 {
+			q.Limit--
+			if q.Limit == 0 {
+				break
+			}
+		}
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return telemetry.Scan(ctx, f, q, yield)
+	return nil
 }

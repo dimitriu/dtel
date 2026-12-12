@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -22,6 +23,63 @@ var ErrIncomplete = errors.New("directory is not finalized")
 // ScanDir reads log, span, then metric rows with a single shared limit.
 // Unsealed directories yield only published frames and return ErrIncomplete.
 func ScanDir(ctx context.Context, dir string, q Query, yield func(Record) error) error {
+	return scanDir(ctx, dir, &q, yield, make(map[string]cursor))
+}
+
+type cursor struct{ offset, index int64 }
+
+// FollowDir advances a separate cursor for each signal. Only complete
+// published index entries count. A sealed run receives one final pass.
+func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yield func(Record) error, progress func() error) error {
+	if idle <= 0 {
+		return errors.New("expected a positive idle timeout")
+	}
+	positions := make(map[string]cursor)
+	last := time.Now()
+	var previous int64
+	for {
+		// Check before scanning so the last pass includes every frame
+		// flushed by Abort, even if the writer stops during this pass.
+		_, markerErr := os.Stat(filepath.Join(dir, "incomplete"))
+		if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+			return markerErr
+		}
+		err := scanDir(ctx, dir, &q, yield, positions)
+		if !errors.Is(err, ErrIncomplete) {
+			return err
+		}
+		if q.Limit < 0 {
+			return nil
+		}
+		var size int64
+		for _, pos := range positions {
+			size += pos.offset
+		}
+		if size != previous {
+			if err := progress(); err != nil {
+				return err
+			}
+			previous = size
+			last = time.Now()
+		}
+		if markerErr == nil {
+			return ErrIncomplete
+		}
+		if time.Since(last) >= idle {
+			return fmt.Errorf("%w after %s idle", ErrIncomplete, idle)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func scanDir(ctx context.Context, dir string, q *Query, yield func(Record) error, positions map[string]cursor) error {
+	if q.Limit < 0 {
+		return nil
+	}
 	if err := q.Validate(); err != nil {
 		return err
 	}
@@ -47,12 +105,12 @@ func ScanDir(ctx context.Context, dir string, q Query, yield func(Record) error)
 		return err
 	}
 	defer d.Close()
-	for _, sig := range signals {
-		meta, exists := manifest[sig]
-		if !q.includes(sig) || (manifest != nil && !exists) {
+	for _, signal := range signals {
+		meta, exists := manifest[signal]
+		if !q.includes(signal) || (manifest != nil && !exists) {
 			continue
 		}
-		base := filepath.Join(dir, sig+"s")
+		base := filepath.Join(dir, signal+"s")
 		f, err := os.Open(base + ".ndjson.zst")
 		if manifest == nil && errors.Is(err, os.ErrNotExist) {
 			continue
@@ -60,10 +118,12 @@ func ScanDir(ctx context.Context, dir string, q Query, yield func(Record) error)
 		if err != nil {
 			return err
 		}
-		err = q.frames(ctx, d, f, base+".idx", meta, manifest != nil, yield)
+		pos := positions[signal]
+		err = q.frames(ctx, d, f, base+".idx", meta, manifest != nil, yield, &pos)
+		positions[signal] = pos
 		f.Close()
 		if err != nil {
-			return fmt.Errorf("%s: %w", sig, err)
+			return fmt.Errorf("%s: %w", signal, err)
 		}
 		if q.Limit < 0 {
 			break
@@ -86,7 +146,7 @@ func validIndex(idx *os.File, meta seal) bool {
 	return err == nil && meta.Index == fmt.Sprintf("%x", h.Sum(nil))
 }
 
-func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path string, meta seal, sealed bool, yield func(Record) error) error {
+func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path string, meta seal, sealed bool, yield func(Record) error, pos *cursor) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -97,7 +157,10 @@ func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path st
 		damaged = fmt.Errorf("file has %d bytes, expected %d", size, meta.Size)
 		size = min(size, meta.Size)
 	}
-	if !sealed && size == 0 {
+	if size < pos.offset {
+		return errors.New("published data shrank")
+	}
+	if !sealed && size == pos.offset {
 		return nil
 	}
 	idx, err := os.Open(path)
@@ -105,7 +168,7 @@ func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path st
 		defer idx.Close()
 	}
 	if sealed && (err != nil || !validIndex(idx, meta)) {
-		if err := d.Reset(io.NewSectionReader(f, 0, size)); err != nil {
+		if err := d.Reset(io.NewSectionReader(f, pos.offset, size-pos.offset)); err != nil {
 			return err
 		}
 		return errors.Join(q.lines(ctx, d, yield), damaged)
@@ -113,9 +176,12 @@ func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path st
 	if err != nil {
 		return err
 	}
+	if _, err = idx.Seek(pos.index, io.SeekStart); err != nil {
+		return err
+	}
 	in := bufio.NewReader(idx)
 	var compressed, plain []byte
-	for off := int64(0); off < size; {
+	for off := pos.offset; off < size; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -140,6 +206,8 @@ func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path st
 		}
 		start := off
 		off += n
+		pos.offset = off
+		pos.index += entrySize
 		if !q.overlaps(lo, hi) {
 			continue
 		}

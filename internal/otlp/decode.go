@@ -61,15 +61,15 @@ func attrs(kvs []*common.KeyValue) row {
 	return out
 }
 
-func base(sig string, ts uint64, res row, scope *common.InstrumentationScope, kv []*common.KeyValue) row {
-	r := row{"v": 1, "sig": sig, "res": res, "attr": attrs(kv)}
+func base(signal string, ts uint64, res row, scope *common.InstrumentationScope, kv []*common.KeyValue) row {
+	r := row{"v": 1, "signal": signal, "res": res, "attr": attrs(kv)}
 	if ts == 0 {
 		ts = uint64(time.Now().UnixNano())
 		r["ts_source"] = "receipt"
 	}
 	r["ts"] = strconv.FormatUint(ts, 10)
-	if svc, ok := res["service.name"].(string); ok {
-		r["svc"] = svc
+	if service, ok := res["service.name"].(string); ok {
+		r["service"] = service
 	}
 	if scope != nil {
 		r["scope"] = scope.Name
@@ -88,8 +88,7 @@ func (r row) ids(t, s []byte) {
 
 // In OTLP v1.12 the data messages and export requests use the same
 // repeated resource field (1). Import only signal types, not gRPC services.
-func decode(path string, b []byte, emit func(row) error) error {
-	unmarshal := proto.UnmarshalOptions{RecursionLimit: 64, DiscardUnknown: true}.Unmarshal
+func decode(path string, b []byte, unmarshal func([]byte, proto.Message) error, emit func(row) error) error {
 	switch path {
 	case "/v1/logs":
 		var data logs.LogsData
@@ -259,9 +258,14 @@ func points(res row, scope *common.InstrumentationScope, m *metrics.Metric, emit
 
 // Validate and bound a whole request before publishing any of its rows.
 func batch(path string, b []byte) ([]telemetry.Record, error) {
+	opts := proto.UnmarshalOptions{RecursionLimit: 64, DiscardUnknown: true}
+	return decodeBatch(path, b, opts.Unmarshal)
+}
+
+func decodeBatch(path string, b []byte, unmarshal func([]byte, proto.Message) error) ([]telemetry.Record, error) {
 	var records []telemetry.Record
 	bytes := 0
-	err := decode(path, b, func(r row) error {
+	err := decode(path, b, unmarshal, func(r row) error {
 		line, err := json.Marshal(r)
 		if err != nil {
 			return err

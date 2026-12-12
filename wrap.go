@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -29,12 +30,12 @@ func (o *options) childEnv(endpoint, dir, id string) []string {
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "DTEL_STORE", "DTEL_DEBUG", "DTEL_HELP", "DTEL_ID", "DTEL_DIR", "DTEL_ENDPOINT", "DTEL_PARENT_ID":
+		case "DTEL_PRESERVE_OTLP", "DTEL_BIN", "DTEL_HOOKS", "DTEL_HOOK_TIMEOUT", "DTEL_EXIT_CODE", "DTEL_REPORT_FILE", "DTEL_STORE", "DTEL_DEBUG", "DTEL_HELP", "DTEL_ID", "DTEL_DIR", "DTEL_ENDPOINT", "DTEL_PARENT_ID":
 			continue
 		}
 		if suffix, ok := strings.CutPrefix(key, "OTEL_EXPORTER_OTLP_"); ok {
-			for _, sig := range []string{"LOGS_", "METRICS_", "TRACES_"} {
-				suffix = strings.TrimPrefix(suffix, sig)
+			for _, prefix := range []string{"LOGS_", "METRICS_", "TRACES_"} {
+				suffix = strings.TrimPrefix(suffix, prefix)
 			}
 			switch suffix {
 			case "ENDPOINT", "PROTOCOL", "HEADERS", "CERTIFICATE", "CLIENT_KEY", "CLIENT_CERTIFICATE", "INSECURE":
@@ -57,7 +58,7 @@ func (o *options) childEnv(endpoint, dir, id string) []string {
 func (o *options) createRun() (string, *telemetry.Writer, error) {
 	store := o.store
 	if store == "" {
-		store = os.TempDir()
+		store = defaultStore
 	}
 	root, err := filepath.Abs(store)
 	if err != nil {
@@ -78,6 +79,10 @@ func (o *options) createRun() (string, *telemetry.Writer, error) {
 }
 
 func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
+	bin, err := os.Executable()
+	if err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -87,17 +92,38 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	r := newReport(dir)
 	endpoint := "http://" + ln.Addr().String()
 	receiver := otlp.New(w)
+	var raw *os.File
+	digest := sha256.New()
+	if o.preserve {
+		raw, err = os.OpenFile(filepath.Join(dir, "requests.otlp"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return r.finish(sealRun(dir, w, err), o.reportFile)
+		}
+		receiver.Originals = io.MultiWriter(raw, digest)
+	}
 	server := &http.Server{Handler: receiver, ReadTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 32 << 10}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(ln) }()
 
 	cmd := exec.CommandContext(ctx, o.program[0], o.program[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, os.Stderr
-	cmd.Env = o.childEnv(endpoint, dir, filepath.Base(dir))
-	childErr := waitForChild(cmd)
+	cmd.Env = append(o.childEnv(endpoint, dir, filepath.Base(dir)), "DTEL_BIN="+bin)
+	started := time.Now()
+	var childErr error
+	var concurrent *hook
+	hookErr := o.startHook("pre-start", cmd.Env).wait(o.hookTimeout)
+	if hookErr == nil {
+		childErr = waitForChild(cmd, func() { concurrent = o.startHook("after-start", cmd.Env) })
+	}
+	elapsed := time.Since(started)
 
+	if cmd.ProcessState != nil {
+		env := append(cmd.Env, "DTEL_EXIT_CODE="+strconv.Itoa(exitCode(childErr)))
+		hookErr = o.startHook("after-exit", env).wait(o.hookTimeout)
+	}
 	// Stop admission only after the child has had a chance to flush its SDK.
 	drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -110,14 +136,29 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 		serveErr = nil
 	}
 	captureErr := errors.Join(serveErr, shutdownErr)
-	if n := receiver.Finish(); n > 0 {
+	stats := receiver.Finish()
+	if n := stats.Rejected; n > 0 {
 		captureErr = errors.Join(captureErr, fmt.Errorf("%d rejected requests", n))
 	}
-	if captureErr == nil {
-		captureErr = w.Close()
-	} else {
-		captureErr = errors.Join(captureErr, w.Abort())
+	if raw != nil {
+		captureErr = errors.Join(captureErr, raw.Close())
+		r.OTLPDigest = fmt.Sprintf("%x", digest.Sum(nil))
 	}
+	r.Stats = stats
+	status := "not-started"
+	if cmd.ProcessState != nil {
+		code := exitCode(childErr)
+		status = strconv.Itoa(code)
+		r.Exit = &code
+	} else {
+		captureErr = errors.Join(captureErr, errors.New("program did not start"))
+	}
+	captureErr = sealRun(dir, w, captureErr)
+	hookErr = errors.Join(hookErr, concurrent.wait(o.hookTimeout))
+	r.HookFailed = hookErr != nil
+	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr)
+	fmt.Fprintf(o.stderr, "dtel: exit=%s elapsed=%s logs=%d spans=%d metrics=%d rejected=%d\n",
+		status, elapsed.Round(time.Millisecond), stats.Logs, stats.Spans, stats.Metrics, stats.Rejected)
 	if childErr != nil {
 		if captureErr != nil {
 			fmt.Fprintln(os.Stderr, "dtel:", captureErr)
@@ -127,20 +168,21 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 	return captureErr
 }
 
-func waitForChild(cmd *exec.Cmd) error {
+func waitForChild(cmd *exec.Cmd, started func()) error {
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	started()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
 		return err
-	case sig := <-signals:
-		cmd.Process.Signal(sig)
+	case received := <-signals:
+		cmd.Process.Signal(received)
 	}
 	select {
 	case err := <-done:

@@ -31,10 +31,12 @@ type Record struct {
 // Parse reads the envelope, leaving signal-specific data in Raw.
 func Parse(line []byte) (Record, error) {
 	var h struct {
-		V            int
-		Sig, Svc, Ts string
-		Trace        string `json:"trace_id"`
-		Res, Attr    *struct{}
+		V                   int
+		Signal, Service, Ts string
+		LegacySignal        string `json:"sig"`
+		LegacyService       string `json:"svc"`
+		Trace               string `json:"trace_id"`
+		Res, Attr           *struct{}
 	}
 	if len(line) > maxRow || bytes.ContainsAny(line, "\r\n") || !utf8.Valid(line) {
 		return Record{}, errors.New("expected a single UTF-8 line of at most 8 MiB")
@@ -42,14 +44,21 @@ func Parse(line []byte) (Record, error) {
 	if err := json.Unmarshal(line, &h); err != nil {
 		return Record{}, err
 	}
-	if h.V != 1 || !slices.Contains(signals, h.Sig) || h.Res == nil || h.Attr == nil {
-		return Record{}, errors.New("expected v=1, sig=log|span|metric and res and attr objects")
+	// Read older v1 archives without rewriting the original NDJSON.
+	if h.Signal == "" {
+		h.Signal = h.LegacySignal
+	}
+	if h.Service == "" {
+		h.Service = h.LegacyService
+	}
+	if h.V != 1 || !slices.Contains(signals, h.Signal) || h.Res == nil || h.Attr == nil {
+		return Record{}, errors.New("expected v=1, signal=log|span|metric and res and attr objects")
 	}
 	ts, err := strconv.ParseInt(h.Ts, 10, 64)
 	if err != nil {
 		return Record{}, fmt.Errorf("ts: %w", err)
 	}
-	return Record{Raw: line, Signal: h.Sig, Service: h.Svc, TraceID: h.Trace, Time: ts}, nil
+	return Record{Raw: line, Signal: h.Signal, Service: h.Service, TraceID: h.Trace, Time: ts}, nil
 }
 
 // Query combines all supplied filters. Bounds are Unix nanoseconds.
@@ -85,15 +94,16 @@ func (q Query) Validate() error {
 	return nil
 }
 
-func (q Query) includes(sig string) bool {
-	return len(q.Signals) == 0 || slices.Contains(q.Signals, sig)
+func (q Query) includes(signal string) bool {
+	return len(q.Signals) == 0 || slices.Contains(q.Signals, signal)
 }
 
 func (q Query) overlaps(lo, hi int64) bool {
 	return (q.From == nil || hi >= *q.From) && (q.To == nil || lo < *q.To)
 }
 
-func (q Query) matches(r Record) bool {
+// Matches applies the record filters independently of the output limit.
+func (q Query) Matches(r Record) bool {
 	return q.includes(r.Signal) && q.overlaps(r.Time, r.Time) &&
 		(q.Service == "" || q.Service == r.Service) &&
 		(q.TraceID == "" || q.TraceID == r.TraceID) &&
@@ -143,7 +153,7 @@ func (q *Query) lines(ctx context.Context, src io.Reader, yield func(Record) err
 		if err != nil {
 			return fmt.Errorf("line %d: %w", n, err)
 		}
-		if !q.matches(r) {
+		if !q.Matches(r) {
 			continue
 		}
 		if err := yield(r); err != nil {

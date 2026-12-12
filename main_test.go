@@ -1,241 +1,1449 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/csv"
-	"errors"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
-	"syscall"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"dtel/telemetry"
+	common "go.opentelemetry.io/proto/otlp/common/v1"
+	logs "go.opentelemetry.io/proto/otlp/logs/v1"
+	metrics "go.opentelemetry.io/proto/otlp/metrics/v1"
+	resource "go.opentelemetry.io/proto/otlp/resource/v1"
+	trace "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
 )
 
-const row = `{"v":1,"ts":"1704067200000000001","sig":"log","svc":"pay","trace_id":"abcdef0123456789abcdef0123456789","body":"a,\"b\"\nc","res":{},"attr":{"k":true},"id":9007199254740993,"nil":null}`
-const span = `{"v":1,"ts":"1704067200000000002","sig":"span","svc":"auth","res":{},"attr":{}}`
+const row = `{"v":1,"ts":"1704067200000000001","signal":"log","service":"pay","trace_id":"abcdef0123456789abcdef0123456789","body":"a,\"b\"\nc","res":{},"attr":{"k":true},"id":9007199254740993,"nil":null}`
+const span = `{"v":1,"ts":"1704067200000000002","signal":"span","service":"auth","res":{},"attr":{}}`
 
-func invoke(t *testing.T, input string, args ...string) string {
+// TestMain reuses the test executable as dtel. Only the child calls main,
+// so os.Exit, signals and process-wide environment changes stay isolated.
+func TestMain(m *testing.M) {
+	if os.Getenv("DTEL_TEST_ROLE") == "cli" {
+		os.Unsetenv("DTEL_TEST_ROLE")
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+type cli struct {
+	t      testing.TB
+	env    map[string]string
+	stdout *os.File // optional descriptor for pipe and write failure tests
+}
+
+type result struct {
+	out, diag string
+	code      int
+}
+
+func newCLI(t testing.TB) cli {
+	return cli{t: t, env: map[string]string{"DTEL_STORE": t.TempDir()}}
+}
+
+func must(t testing.TB, err error) {
 	t.Helper()
-	var out bytes.Buffer
-	if err := run(t.Context(), args, strings.NewReader(input), &out); err != nil {
-		t.Fatalf("%v: %v", args, err)
-	}
-	return out.String()
-}
-
-// Give fixtures stable names so archive ordering is deterministic.
-func writeRun(t *testing.T, dir, input string, args ...string) {
-	t.Helper()
-	root := t.TempDir()
-	if got := invoke(t, input, append([]string{"write", "--store", root}, args...)...); got != "" {
-		t.Fatal(got)
-	}
-	runs, err := os.ReadDir(root)
-	if err != nil || len(runs) != 1 || len(runs[0].Name()) != 32 {
-		t.Fatal(runs, err)
-	}
-	if err := os.Rename(filepath.Join(root, runs[0].Name()), dir); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestCLI(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "run")
-	rows := row + "\n" + span + "\n"
-	t.Setenv("DTEL_DIR", "")
-	writeRun(t, dir, rows)
-	filters := []string{
-		"slice", "--svc", "pay", "--sig", "log,span",
-		"--trace", "ABCDEF0123456789ABCDEF0123456789",
-		"--from", "2024-01-01T00:00:00.000000001Z",
-		"--to", "2024-01-01T00:00:00.000000002Z",
-	}
-	for _, source := range [][]string{{"-"}, {"-f", dir}, {filepath.Join(dir, "logs.ndjson.zst")}} {
-		got := invoke(t, rows, append(filters, source...)...)
-		if got != row+"\n" {
-			t.Errorf("input %v got %q", source, got)
-		}
-	}
-	t.Setenv("DTEL_DIR", dir)
-	if got := invoke(t, "", "slice", "--limit", "1"); got != row+"\n" {
-		t.Fatal(got)
-	}
-	if got := invoke(t, span, "slice", "-"); got != span+"\n" {
-		t.Fatal(got)
-	}
-	if got := invoke(t, "", "slice", "--svc", "none"); got != "" {
-		t.Fatal(got)
-	}
-	if got := invoke(t, rows, "slice", "--to", "2024-01-01T00:00:00.000000002Z", "-"); got != row+"\n" {
-		t.Fatal(got)
-	}
-	if got := invoke(t, "", "slice", "--sig", "span"); got != span+"\n" {
-		t.Fatal(got)
-	}
-}
-
-func TestCSV(t *testing.T) {
-	t.Setenv("DTEL_DIR", "")
-	text := invoke(t, row+"\n"+span, "csv", "--fields", "svc,body,id,attr,nil,missing")
-	records, err := csv.NewReader(strings.NewReader(text)).ReadAll()
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (c cli) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, os.Args[0], args...)
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "DTEL_") && !strings.HasPrefix(entry, "OTEL_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	for k, v := range c.env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	// Avoid the race detector's one second sleep for every CLI invocation.
+	cmd.Env = append(cmd.Env, "DTEL_TEST_ROLE=cli", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	return cmd
+}
+
+func (c cli) run(input string, args ...string) result {
+	c.t.Helper()
+	timeout := 15 * time.Second
+	if _, ok := c.t.(*testing.B); ok {
+		timeout = 10 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(c.t.Context(), timeout)
+	defer cancel()
+	cmd := c.command(ctx, args...)
+	var out, diag bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(input), &out, &diag
+	if c.stdout != nil {
+		cmd.Stdout = c.stdout
+	}
+	if err := cmd.Run(); err != nil {
+		if _, ok := err.(*exec.ExitError); !ok || ctx.Err() != nil {
+			c.t.Fatalf("dtel %q: %v %s", args, err, diag.String())
+		}
+	}
+	return result{out.String(), diag.String(), cmd.ProcessState.ExitCode()}
+}
+
+func (c cli) check(code int, input string, args ...string) result {
+	c.t.Helper()
+	r := c.run(input, args...)
+	if r.code != code {
+		c.t.Fatalf("dtel %q: exit %d, want %d: %s", args, r.code, code, r.diag)
+	}
+	return r
+}
+
+func (c cli) want(input, want string, args ...string) {
+	c.t.Helper()
+	if got := c.check(0, input, args...).out; got != want {
+		c.t.Fatalf("dtel %q: got %d bytes starting %.200q, want %d starting %.200q", args, len(got), got, len(want), want)
+	}
+}
+
+func runPath(t testing.TB, r result) string {
+	t.Helper()
+	first, _, _ := strings.Cut(r.diag, "\n")
+	dir := strings.TrimPrefix(first, "dtel: ")
+	id, err := hex.DecodeString(filepath.Base(dir))
+	if !filepath.IsAbs(dir) || err != nil || len(id) != 16 {
+		t.Fatalf("missing run path: %q", r.diag)
+	}
+	return dir
+}
+
+func (c cli) write(input string, args ...string) string {
+	c.t.Helper()
+	r := c.check(0, input, append([]string{"write"}, args...)...)
+	if r.out != "" {
+		c.t.Fatalf("write stdout: %q", r.out)
+	}
+	return runPath(c.t, r)
+}
+
+func TestReadme(t *testing.T) {
+	for _, code := range []int{0, 17} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t)
+			c.env["DTEL_ID"] = "parent"
+			c.env["DTEL_TEST_EXIT"] = strconv.Itoa(code)
+			c.env["OTEL_EXPORTER_OTLP_HEADERS"] = "secret"
+			c.env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = "https://example.invalid"
+			c.env["OTEL_EXPORTER_OTLP_METRICS_HEADERS"] = "secret"
+			c.env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] = "grpc"
+			r := c.check(code, "", "--", os.Args[0], "-test.run=^TestProducer$")
+			if r.out != "workload stdout\n" || !strings.Contains(r.diag, fmt.Sprintf("exit=%d elapsed=", code)) ||
+				!strings.Contains(r.diag, "logs=1 spans=1 metrics=2 rejected=0") {
+				t.Fatalf("%+v", r)
+			}
+			dir := runPath(t, r)
+			if filepath.Dir(dir) != c.env["DTEL_STORE"] {
+				t.Fatal(dir)
+			}
+			if got := c.check(0, "", "ERROR").out; !strings.Contains(got, "charge") {
+				t.Fatal(got)
+			}
+			const timings = "service,name,duration_ns\ncheckout,charge,5\n"
+			spans := c.check(0, "", "--signal", "span").out
+			c.want(spans, timings, "csv", "--fields", "service,name,duration_ns", "-")
+			c.want("", timings, "--signal", "span", "csv", "--fields", "service,name,duration_ns")
+			c.want("", "signal,ts,service,body,status,duration_ns,val\nlog,12,checkout,hello,,,\nspan,15,checkout,,ERROR,5,\nmetric,16,checkout,,,,9007199254740993\nmetric,17,checkout,,,,0.5\n",
+				"csv", "-f", dir, "--fields", "signal,ts,service,body,status,duration_ns,val")
+			c.want("", "", "--signal", "metric", "--from", "10m")
+			if got := c.check(0, "", "--signal", "metric", "--from", "1970-01-01T00:00:00.000000016Z", "--to", "1970-01-01T00:00:00.000000017Z").out; !strings.Contains(got, "9007199254740993") || strings.Contains(got, "0.5") {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+// The wrapped workload runs in a separate process with the real OTLP environment.
+func TestProducer(t *testing.T) {
+	code, err := strconv.Atoi(os.Getenv("DTEL_TEST_EXIT"))
+	if err != nil {
+		t.Skip("only run as the wrapped workload")
+	}
+	produce(t)
+	fmt.Println("workload stdout")
+	os.Exit(code)
+}
+
+func produce(t *testing.T) {
+	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if !strings.HasPrefix(endpoint, "http://127.0.0.1:") || os.Getenv("DTEL_ENDPOINT") != endpoint ||
+		os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL") != "http/protobuf" || os.Getenv("DTEL_PARENT_ID") != "parent" ||
+		os.Getenv("DTEL_ID") != filepath.Base(os.Getenv("DTEL_DIR")) {
+		t.Fatal("missing execution context")
+	}
+	for _, key := range []string{"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"} {
+		if _, ok := os.LookupEnv(key); ok {
+			t.Fatalf("inherited %s", key)
+		}
+	}
+	str := func(s string) *common.AnyValue {
+		return &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: s}}
+	}
+	res := &resource.Resource{Attributes: []*common.KeyValue{{Key: "service.name", Value: str("checkout")}}}
+	log := &logs.LogRecord{TimeUnixNano: 12, Body: str("hello")}
+	span := &trace.Span{Name: "charge", StartTimeUnixNano: 10, EndTimeUnixNano: 15, Status: &trace.Status{Code: trace.Status_STATUS_CODE_ERROR}}
+	point := &metrics.NumberDataPoint{TimeUnixNano: 16, Value: &metrics.NumberDataPoint_AsInt{AsInt: 9007199254740993}}
+	ratio := &metrics.NumberDataPoint{TimeUnixNano: 17, Value: &metrics.NumberDataPoint_AsDouble{AsDouble: 0.5}}
+	metric := &metrics.Metric{Name: "orders", Data: &metrics.Metric_Gauge{Gauge: &metrics.Gauge{DataPoints: []*metrics.NumberDataPoint{point, ratio}}}}
+	requests := map[string]proto.Message{
+		"logs":    &logs.LogsData{ResourceLogs: []*logs.ResourceLogs{{Resource: res, ScopeLogs: []*logs.ScopeLogs{{LogRecords: []*logs.LogRecord{log}}}}}},
+		"traces":  &trace.TracesData{ResourceSpans: []*trace.ResourceSpans{{Resource: res, ScopeSpans: []*trace.ScopeSpans{{Spans: []*trace.Span{span}}}}}},
+		"metrics": &metrics.MetricsData{ResourceMetrics: []*metrics.ResourceMetrics{{Resource: res, ScopeMetrics: []*metrics.ScopeMetrics{{Metrics: []*metrics.Metric{metric}}}}}},
+	}
+	for path, message := range requests {
+		body, err := proto.Marshal(message)
+		must(t, err)
+		var encoding string
+		if path == "traces" {
+			body, encoding = compressed(t, body), "gzip"
+		}
+		if status := post(t, endpoint, "/v1/"+path, protobuf, encoding, body); status != 200 {
+			t.Fatal(path, status)
+		}
+	}
+	if os.Getenv("DTEL_TEST_REJECT") == "1" {
+		if status := post(t, endpoint, "/v1/logs", protobuf, "", []byte{0xff}); status != 400 {
+			t.Fatal(status)
+		}
+	}
+}
+
+const protobuf = "application/x-protobuf"
+
+func compressed(t *testing.T, data []byte) []byte {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, err := gz.Write(data)
+	must(t, err)
+	must(t, gz.Close())
+	return buf.Bytes()
+}
+
+func post(t *testing.T, endpoint, path, typ, encoding string, body []byte) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+path, bytes.NewReader(body))
+	must(t, err)
+	req.Header.Set("Content-Type", typ)
+	req.Header.Set("Content-Encoding", encoding)
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	defer resp.Body.Close()
+	reply, err := io.ReadAll(resp.Body)
+	must(t, err)
+	if (resp.StatusCode == 200) != (len(reply) == 0) || resp.Header.Get("Content-Type") != protobuf {
+		t.Fatalf("%s: %s, unexpected response %q", path, resp.Status, reply)
+	}
+	return resp.StatusCode
+}
+
+// Keep a wrapped command alive on stdin while the test uses its actual
+// receiver. Closing the pipe lets dtel finalize the run before we read it.
+func (c cli) capture(t *testing.T, send func(dir, endpoint string) int) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := c.command(ctx, "--", "/bin/sh", "-c", `printf '%s\n' "$DTEL_DIR" "$DTEL_ENDPOINT"; read -r line || :`)
+	var diag bytes.Buffer
+	cmd.Stderr = &diag
+	in, err := cmd.StdinPipe()
+	must(t, err)
+	out, err := cmd.StdoutPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	var want int
+	defer func() {
+		in.Close()
+		err := cmd.Wait()
+		if !t.Failed() && (ctx.Err() != nil || cmd.ProcessState.ExitCode() != want) {
+			t.Fatalf("capture: %v, want exit %d: %s", err, want, diag.String())
+		}
+	}()
+	scanner := bufio.NewScanner(out)
+	next := func() string {
+		if !scanner.Scan() {
+			t.Fatalf("missing capture context: %v", scanner.Err())
+		}
+		return scanner.Text()
+	}
+	dir, endpoint := next(), next()
+	want = send(dir, endpoint)
+	return dir
+}
+
+// resource_logs -> scope_logs -> log_records -> observed_time_unix_nano.
+func observed(at byte) []byte {
+	return []byte{0x0a, 13, 0x12, 11, 0x12, 9, 0x59, at, 0, 0, 0, 0, 0, 0, 0}
+}
+
+func TestRequests(t *testing.T) {
+	c := newCLI(t)
+	wire := observed(42)
+	large := make([]byte, 4<<20+1)
+	dir := c.capture(t, func(_, endpoint string) int {
+		for _, tc := range []struct {
+			path, typ, encoding string
+			body                []byte
+			status              int
+		}{
+			{"/v1/logs", protobuf, "identity", wire, 200},
+			{"/v1/metrics", protobuf, "", nil, 200},
+			{"/v1/logs", "application/json", "", wire, 415},
+			{"/v1/logs", protobuf, "other", wire, 415},
+			{"/v1/logs", protobuf, "gzip", wire, 400},
+			{"/v1/logs", protobuf, "gzip", compressed(t, large), 400},
+			{"/v1/logs", protobuf, "", append(wire, 0xff), 400},
+			{"/v1/logs", protobuf, "", large, 400},
+			{"/missing", protobuf, "", wire, 404},
+		} {
+			if got := post(t, endpoint, tc.path, tc.typ, tc.encoding, tc.body); got != tc.status {
+				t.Fatalf("%s %s: got %d, want %d", tc.path, tc.encoding, got, tc.status)
+			}
+		}
+		return 2
+	})
+	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":7`) {
+		t.Fatal(r)
+	}
+	if r := c.check(2, "", "csv", "--fields", "ts,ts_source", dir); r.out != "ts,ts_source\n42,observed\n" {
+		t.Fatal(r)
+	}
+}
+
+func TestMetrics(t *testing.T) {
+	c := newCLI(t)
+	sum := &metrics.Sum{IsMonotonic: true, AggregationTemporality: metrics.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA,
+		DataPoints: []*metrics.NumberDataPoint{
+			{TimeUnixNano: 2, StartTimeUnixNano: 1, Value: &metrics.NumberDataPoint_AsDouble{AsDouble: 0.5}},
+			{TimeUnixNano: 3, Value: &metrics.NumberDataPoint_AsInt{AsInt: 0}},
+		}}
+	hist := &metrics.Histogram{DataPoints: []*metrics.HistogramDataPoint{{TimeUnixNano: 4, Count: 3, ExplicitBounds: []float64{1}, BucketCounts: []uint64{1, 2}}}}
+	exp := &metrics.ExponentialHistogram{DataPoints: []*metrics.ExponentialHistogramDataPoint{{TimeUnixNano: 5, Count: 1, ZeroCount: 1}}}
+	summary := &metrics.Summary{DataPoints: []*metrics.SummaryDataPoint{{TimeUnixNano: 6, Count: 2, Sum: 4.5}}}
+	ms := []*metrics.Metric{
+		{Name: "a", Data: &metrics.Metric_Sum{Sum: sum}},
+		{Name: "b", Data: &metrics.Metric_Histogram{Histogram: hist}},
+		{Name: "c", Data: &metrics.Metric_ExponentialHistogram{ExponentialHistogram: exp}},
+		{Name: "d", Data: &metrics.Metric_Summary{Summary: summary}},
+	}
+	data := &metrics.MetricsData{ResourceMetrics: []*metrics.ResourceMetrics{{ScopeMetrics: []*metrics.ScopeMetrics{{Metrics: ms}}}}}
+	dir := c.capture(t, func(_, endpoint string) int {
+		body, err := proto.Marshal(data)
+		must(t, err)
+		if got := post(t, endpoint, "/v1/metrics", protobuf, "", body); got != 200 {
+			t.Fatal(got)
+		}
+		// A malformed final metric must reject the entire second batch.
+		data.ResourceMetrics[0].ScopeMetrics[0].Metrics = append(ms, &metrics.Metric{Name: "missing data"})
+		body, err = proto.Marshal(data)
+		must(t, err)
+		if got := post(t, endpoint, "/v1/metrics", protobuf, "", body); got != 400 {
+			t.Fatal(got)
+		}
+		return 2
+	})
+	rows := strings.Split(strings.TrimSpace(c.check(2, "", "slice", dir).out), "\n")
+	if len(rows) != 5 {
+		t.Fatalf("got %d metric rows, want 5", len(rows))
+	}
+	for i, want := range []string{"sum", "sum", "histogram", "exponential_histogram", "summary"} {
+		var r map[string]any
+		must(t, json.Unmarshal([]byte(rows[i]), &r))
+		if r["kind"] != want || r["ts"] != strconv.Itoa(i+2) {
+			t.Fatal(r)
+		}
+		if i >= 2 && r[want] == nil {
+			t.Fatalf("missing distribution %v", r)
+		}
+		if i == 0 && (r["val"] != 0.5 || r["temporality"] != "delta" || r["monotonic"] != true || r["start_ts"] != "1") {
+			t.Fatal(r)
+		}
+		if i == 1 && r["val"] != "0" {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestWriteFailureIsTerminal(t *testing.T) {
+	for _, file := range []string{"logs.idx", "logs.ndjson.zst"} {
+		t.Run(file, func(t *testing.T) {
+			c := newCLI(t)
+			dir := c.capture(t, func(dir, endpoint string) int {
+				// Block creation, then remove the obstacle. A second request
+				// must still fail once the writer has lost a batch.
+				path := filepath.Join(dir, file)
+				must(t, os.Mkdir(path, 0700))
+				for i := range 2 {
+					if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(42)); got != 500 {
+						t.Fatalf("attempt %d: HTTP %d", i+1, got)
+					}
+					if i == 0 {
+						must(t, os.Remove(path))
+					}
+				}
+				return 2
+			})
+			if _, err := os.Stat(filepath.Join(dir, "manifest.json")); !os.IsNotExist(err) {
+				t.Fatal("sealed failed write", err)
+			}
+			if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":2`) || !strings.Contains(r.out, `"logs":0`) {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestLivePublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	c := newCLI(t)
+	var want strings.Builder
+	want.WriteString("ts\n")
+	var follow *exec.Cmd
+	var live bytes.Buffer
+	dir := c.capture(t, func(dir, endpoint string) int {
+		follow = c.command(ctx, "slice", "--follow", dir)
+		follow.Stdout = &live
+		must(t, follow.Start())
+		for i := 1; i <= 40; i++ {
+			if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(byte(i))); got != 200 {
+				t.Fatal(got)
+			}
+			fmt.Fprintln(&want, i)
+			if i%4 == 0 {
+				if r := c.check(2, "", "csv", "--fields", "ts", dir); r.out != want.String() {
+					t.Fatal(r)
+				}
+			}
+		}
+		return 0
+	})
+	must(t, follow.Wait())
+	c.want("", want.String(), "csv", "--fields", "ts", dir)
+	c.want("", live.String(), "slice", dir)
+}
+
+func FuzzBatch(f *testing.F) {
+	f.Add(observed(42))
+	f.Add([]byte{0xff})
+	f.Fuzz(func(t *testing.T, body []byte) {
+		c := newCLI(t)
+		code := 0
+		dir := c.capture(t, func(_, endpoint string) int {
+			for _, path := range []string{"/v1/logs", "/v1/traces", "/v1/metrics"} {
+				switch status := post(t, endpoint, path, protobuf, "", body); status {
+				case 200:
+				case 400:
+					code = 2
+				default:
+					t.Fatalf("%s: HTTP %d", path, status)
+				}
+			}
+			return code
+		})
+		out := c.check(code, "", "slice", dir).out
+		for line := range strings.Lines(out) {
+			if !json.Valid([]byte(line)) {
+				t.Fatal("invalid JSON")
+			}
+		}
+	})
+}
+
+func TestRejectedRequest(t *testing.T) {
+	c := newCLI(t)
+	c.env["DTEL_ID"] = "parent"
+	for _, code := range []int{0, 17} {
+		c.env["DTEL_TEST_EXIT"] = strconv.Itoa(code)
+		c.env["DTEL_TEST_REJECT"] = "1"
+		want := code
+		if code == 0 {
+			want = 2
+		}
+		r := c.check(want, "", "--", os.Args[0], "-test.run=^TestProducer$")
+		if !strings.Contains(r.diag, "rejected=1") || !strings.Contains(r.diag, "1 rejected request") {
+			t.Fatal(r)
+		}
+		dir := runPath(t, r)
+		if got := c.check(2, "", "-f", dir, "ERROR"); !strings.Contains(got.out, "charge") {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestDefaultStore(t *testing.T) {
+	c := newCLI(t)
+	delete(c.env, "DTEL_STORE")
+	c.env["TMPDIR"] = t.TempDir()
+	unique := filepath.Base(c.env["TMPDIR"]) + strconv.FormatInt(time.Now().UnixNano(), 10)
+	record := strings.Replace(row, "pay", unique, 1)
+	dir := c.write(record)
+	if filepath.Dir(dir) != "/tmp" {
+		t.Fatal(dir)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	c.want("", record+"\n", "-f", dir, unique)
+	// Other unsealed runs in /tmp may independently produce exit 2.
+	r := c.run("", "--service", unique)
+	if r.out != record+"\n" || (r.code != 0 && (r.code != 2 || !strings.Contains(r.diag, "directory is not finalized"))) {
+		t.Fatal(r)
+	}
+}
+
+func TestIndependentWrappers(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(func() {
+		runs, err := os.ReadDir(root)
+		if err != nil || len(runs) != 2 {
+			t.Error(runs, err)
+		}
+	})
+	for _, name := range []string{"one", "two"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t)
+			c.env["DTEL_DEBUG"] = "true"
+			c.env["DTEL_LIMIT"] = "invalid"
+			c.env["DTEL_REGEXP"] = "["
+			r := c.check(0, "", "--store", root, "--debug=false", "--", "/bin/sh", "-c",
+				"test -n \"$DTEL_ENDPOINT\" && printf '%s\\n' \"$DTEL_STORE\" \"$DTEL_DIR\" \"$DTEL_DEBUG\" \"$@\"", "sh", "--debug", "--store", "input")
+			dir := runPath(t, r)
+			if r.out != root+"\n"+dir+"\nfalse\n--debug\n--store\ninput\n" || !strings.Contains(r.diag, "logs=0 spans=0 metrics=0") {
+				t.Fatal(r)
+			}
+			newCLI(t).want("", "", "slice", dir)
+		})
+	}
+}
+
+func TestProgramArguments(t *testing.T) {
+	c := newCLI(t)
+	c.want("", "--help --debug\n", "/bin/echo", "--help", "--debug")
+	c.want("", "a b\n", "echo", "a", "b")
+	c.want("", "", "--", "true")
+	c.want("", "", "/usr/bin/true")
+	c.check(143, "", "--", "/bin/sh", "-c", "kill -TERM $$")
+	c.check(2, "", "--", filepath.Join(t.TempDir(), "missing"))
+}
+
+func TestInvalidCLI(t *testing.T) {
+	c := newCLI(t)
+	dir := filepath.Join(t.TempDir(), "absent")
+	for _, args := range [][]string{
+		nil, {"--unknown"}, {"csv"}, {"--dir", dir}, {"slice", "-bogus"},
+		{"slice", "--trace", "abc"}, {"slice", "--to", "never"}, {"--from", "-5m"},
+		{"slice", "--to", "9999-12-01T00:00:00Z"}, {"slice", "--signal", "typo"},
+		{"slice", "--limit", "-1"}, {"slice", "--store", dir, "-"}, {"slice", dir}, {"slice", "--store", dir},
+		{"write", "--store", dir, "--signal", "typo"}, {"["}, {"--store", dir, "-f", "-", "pay"},
+		{"write", "--store", dir, "--regexp", "["}, {"csv", "--fields", "service", "--regexp", "("},
+		{"--store", "one", "slice", "--store", "two"}, {"-f", "a", "slice", "b"},
+		{"--input", "", "x"}, {"--regexp", "abc", "def"}, {"--limit", "1", "--", "program"}, {"--debug", "--"},
+	} {
+		if r := c.check(2, row, args...); r.out != "" || r.diag == "" {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Error("invalid flags created output")
+	}
+	if !strings.Contains(c.check(2, "invalid\n", "slice", "-").diag, "line 1") {
+		t.Fatal("missing line number")
+	}
+}
+
+func TestHelp(t *testing.T) {
+	c := newCLI(t)
+	c.want("", "dtel dev\n", "--version")
+	r := c.check(0, "", "--help")
+	if r.diag != "" {
+		t.Fatal(r.diag)
+	}
+	for _, entry := range []string{
+		"-- PROGRAM [ARG ...]", "PATTERN", "slice", "csv", "write", "report", "compact", "submit",
+		"mark", "--traceparent", "--run-id ID", "--preserve-otlp", "--endpoint URL", "--follow", "--idle-timeout TIME", "--hooks DIR", "--hook-timeout TIME", "--report-file PATH", "--version",
+		"--store ROOT", "--debug", "-h, --help", "-f, --input PATH",
+		"--signal LIST", "--service NAME", "--trace ID", "--from TIME", "--to TIME",
+		"--limit N", "--regexp PATTERN", "--fields LIST", "--format FORMAT",
+	} {
+		_, line, found := strings.Cut(r.out, "\n  "+entry+"  ")
+		line, _, _ = strings.Cut(line, "\n")
+		if !found || strings.TrimSpace(line) == "" {
+			t.Errorf("missing help for %s", entry)
+		}
+	}
+	for _, args := range [][]string{{"-h"}, {"slice", "--help"}, {"csv", "--help"}, {"write", "--help"}} {
+		c.want("", r.out, args...)
+	}
+	c.env["DTEL_HELP"] = "true"
+	c.want("", r.out)
+	c.want(row, row+"\n", "-h=false", "slice", "-")
+}
+
+func TestReadmeSearch(t *testing.T) {
+	c := newCLI(t)
+	const log = `{"v":1,"ts":"1","signal":"log","service":"checkout","trace_id":"abcdef0123456789abcdef0123456789","body":"timeout on /checkout","res":{},"attr":{}}`
+	ts := time.Date(2026, 12, 12, 10, 2, 0, 0, time.UTC).UnixNano()
+	saved := fmt.Sprintf(`{"v":1,"ts":"%d","signal":"span","res":{},"attr":{}}`, ts)
+	dir := c.write(log + "\n" + saved)
+	c.want("", log+"\n", "(?i)error|timeout")
+	c.want("", log+"\n", "--service", "checkout", "--signal", "log", "--limit", "10", "timeout")
+	c.want("", log+"\n", "--trace", "abcdef0123456789abcdef0123456789")
+	c.want("", log+"\n", "--regexp", "/checkout")
+	c.want("", saved+"\n", "--from", "2026-12-12T10:00:00Z", "--to", "2026-12-12T10:05:00Z", "--signal", "span")
+	c.want("", log+"\n"+saved+"\n", "-f", dir, "slice", "--limit", "10")
+	logs := c.check(0, "", "--signal", "log").out
+	c.want(logs, log+"\n", "-f", "-", "timeout")
+	dest := t.TempDir()
+	c.write(c.check(0, "", "--signal", "log", "timeout").out, "--store", dest, "-")
+	c.want("", log+"\n", "--store", dest, "slice", "--limit", "5")
+}
+
+func TestPipeErrors(t *testing.T) {
+	c := newCLI(t)
+	read, write, err := os.Pipe()
+	must(t, err)
+	read.Close()
+	defer write.Close()
+	// A pipe with no reader is normal. Other output errors must fail.
+	bad, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		bad, err = os.Open(os.DevNull)
+	}
+	must(t, err)
+	defer bad.Close()
+	dir := c.write(row)
+	for _, args := range [][]string{
+		{"slice", "-"}, {"-f", "-", "pay"}, {"csv", "--fields", "signal", "-"},
+		{"compact", "-"}, {"compact", "--follow", dir}, {"report", dir},
+	} {
+		c.stdout = write
+		c.check(0, row, args...)
+		c.stdout = bad
+		c.check(2, row, args...)
+	}
+}
+
+func TestScan(t *testing.T) {
+	c := newCLI(t)
+	for _, bad := range []string{
+		"\n", "null", "{}", "{", row + row,
+		strings.Replace(row, "log", "unknown", 1),
+		strings.Replace(row, `"v":1`, `"v":2`, 1),
+		strings.Replace(row, `"res":{}`, `"res":null`, 1),
+		strings.Replace(row, `"attr"`, `"ignored"`, 1),
+		strings.Replace(row, `"1704067200000000001"`, "1", 1),
+		strings.Replace(row, "1704067200000000001", "overflow", 1),
+		strings.Replace(row, "pay", "\xff", 1),
+	} {
+		if got := c.check(2, bad, "slice", "-"); got.out != "" || !strings.Contains(got.diag, "line 1") {
+			t.Fatal(got)
+		}
+	}
+	c.want("", "", "slice", "-")
+	c.want(row+"\r\n"+span, row+"\n"+span+"\n", "slice", "-")
+	c.want(row+"\ninvalid", row+"\n", "slice", "--limit", "1", "-")
+	if got := c.check(2, row+"\ninvalid", "slice", "-"); got.out != row+"\n" || !strings.Contains(got.diag, "line 2") {
+		t.Fatal(got)
+	}
+	c.want(row, "", "slice", "--trace", strings.Repeat("b", 32), "-")
+	c.want(row, "", "slice", "--from", timestamp(1), "--to", timestamp(1), "-")
+	c.check(2, row, "slice", "--from", timestamp(2), "--to", timestamp(1), "-")
+}
+
+func TestLineSize(t *testing.T) {
+	c := newCLI(t)
+	const maxRow = 8 << 20
+	for _, size := range []int{100000, maxRow, maxRow + 1} {
+		input := row + strings.Repeat(" ", size-len(row))
+		if size > maxRow {
+			if r := c.check(2, input+"\n", "slice", "-"); r.out != "" {
+				t.Fatal("published oversized row")
+			}
+			continue
+		}
+		c.want("", input+"\n", "slice", c.write(input+"\n"))
+	}
+}
+
+func FuzzParse(f *testing.F) {
+	f.Add([]byte(row))
+	f.Add([]byte("{"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		// One plain line. The CLI also accepts empty streams and compressed input.
+		if len(b) == 0 || bytes.ContainsAny(b, "\r\n") || bytes.HasPrefix(b, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+			return
+		}
+		r := newCLI(t).run(string(b), "slice", "-")
+		if r.code == 2 && r.out == "" {
+			return
+		}
+		if r.code != 0 || !json.Valid(b) || r.out != string(b)+"\n" {
+			t.Fatalf("invalid result: exit %d, %.200s", r.code, r.diag)
+		}
+	})
+}
+
+func timestamp(ns int64) string { return time.Unix(0, ns).UTC().Format(time.RFC3339Nano) }
+
+func record(signal string, ts int64, service string) string {
+	return fmt.Sprintf(`{"v":1,"ts":"%d","signal":"%s","service":"%s","res":{},"attr":{}}`, ts, signal, service)
+}
+
+func TestFilesAndLimits(t *testing.T) {
+	c := newCLI(t)
+	span, metric := record("span", 99, "x"), record("metric", 23, "z")
+	first, second := record("log", 0, "y"), record("log", 1, "z")
+	dir := c.write(strings.Join([]string{span, metric, first, second}, "\n"))
+	ordered := []string{first, second, span, metric}
+	for i := range ordered {
+		c.want("", strings.Join(ordered[:i+1], "\n")+"\n", "slice", "--limit", strconv.Itoa(i+1), dir)
+	}
+	c.want("", second+"\n"+metric+"\n", "slice", "--signal", "metric,log", "--service", "z", "--limit", "2", dir)
+	for _, signal := range []string{"logs", "spans", "metrics"} {
+		if len(readFile(t, dir, signal+".idx")) == 0 {
+			t.Fatal(signal)
+		}
+	}
+}
+
+func readFile(t *testing.T, dir, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	must(t, err)
+	return data
+}
+
+func TestArchive(t *testing.T) {
+	c := newCLI(t)
+	// Pad each row past the frame boundary so write publishes three frames.
+	frame := func(ts int64, service string) string {
+		return record("log", ts, service) + strings.Repeat(" ", 64<<10) + "\n"
+	}
+	first, second, third := frame(30, "foo"), frame(20, "bar"), frame(10, "foo")
+	all := first + second + third
+	dir := c.write(all)
+	const entry = 32
+	index, path := filepath.Join(dir, "logs.idx"), filepath.Join(dir, "logs.ndjson.zst")
+	idx, data := readFile(t, dir, "logs.idx"), readFile(t, dir, "logs.ndjson.zst")
+	var manifest map[string]struct {
+		Bytes int
+		Index string `json:"index_sha256"`
+	}
+	must(t, json.Unmarshal(readFile(t, dir, "manifest.json"), &manifest))
+	meta := manifest["log"]
+	if len(idx) != 3*entry || len(manifest) != 1 || meta.Bytes != len(data) || meta.Index != fmt.Sprintf("%x", sha256.Sum256(idx)) {
+		t.Fatal("manifest does not match files", manifest)
+	}
+	c.want("", all, "slice", path)
+	if zstd, err := exec.LookPath("zstd"); err == nil {
+		out, err := exec.CommandContext(t.Context(), zstd, "-dc", path).Output()
+		must(t, err)
+		if string(out) != all {
+			t.Fatal("independent decoder disagrees")
+		}
+	}
+	checkWindow := func() {
+		t.Helper()
+		c.want("", second+third, "slice", "--from", timestamp(10), "--to", timestamp(30), dir)
+		c.want("", third, "-f", dir, "--to", timestamp(30), "--limit", "1", `"service":"fo+"`)
+	}
+	checkWindow()
+	other := c.write(strings.Repeat(frame(90, "foo"), 3))
+	damaged := bytes.Clone(idx)
+	damaged[entry+13] ^= 1
+	for _, bad := range [][]byte{idx[:entry+4], damaged, readFile(t, other, "logs.idx")} {
+		must(t, os.WriteFile(index, bad, 0600))
+		checkWindow()
+	}
+	must(t, os.Remove(index))
+	checkWindow()
+	must(t, os.WriteFile(index, idx, 0600))
+
+	// A time window can skip a corrupt frame. A full scan must detect it.
+	corrupt := bytes.Clone(data)
+	corrupt[0] ^= 1
+	must(t, os.WriteFile(path, corrupt, 0600))
+	checkWindow()
+	c.check(2, "", "slice", dir)
+	last := binary.LittleEndian.Uint64(idx[2*entry:])
+	for _, cut := range []int{len(data) - 1, int(last), 0} {
+		must(t, os.WriteFile(path, data[:cut], 0600))
+		want := first + second
+		if cut == 0 {
+			want = ""
+		}
+		if got := c.check(2, "", "slice", dir); got.out != want || !strings.Contains(got.diag, "expected") {
+			t.Fatalf("cut at %d: %s", cut, got.diag)
+		}
+	}
+	must(t, os.Remove(path))
+	c.check(2, "", "slice", dir)
+
+	// A reader of an unsealed run can only see complete index entries.
+	must(t, os.WriteFile(path, data, 0600))
+	must(t, os.Remove(filepath.Join(dir, "manifest.json")))
+	must(t, os.Truncate(index, entry+6))
+	if got := c.check(2, "", "slice", dir); got.out != first {
+		t.Fatal("unpublished tail visible")
+	}
+}
+
+func TestIndexedMatchesIndependentOracle(t *testing.T) {
+	c := newCLI(t)
+	rng := rand.New(rand.NewPCG(1234, 56))
+	var input strings.Builder
+	var times [3000]int64
+	for i := range times {
+		times[i] = rng.Int64N(1000)
+		fmt.Fprintln(&input, record("log", times[i], []string{"a", "b"}[i%2]))
+	}
+	dir := c.write(input.String())
+	if len(readFile(t, dir, "logs.idx")) <= 32 {
+		t.Fatal("expected multiple frames")
+	}
+	for range 40 {
+		lo := rng.Int64N(1000)
+		hi := lo + rng.Int64N(200)
+		limit := rng.IntN(200)
+		var want []string
+		for i, ts := range times {
+			if i%2 == 1 && ts >= lo && ts < hi {
+				want = append(want, record("log", ts, "b")+"\n")
+				if len(want) == limit {
+					break
+				}
+			}
+		}
+		c.want("", strings.Join(want, ""), "slice", "--service", "b", "--from", timestamp(lo), "--to", timestamp(hi), "--limit", strconv.Itoa(limit), dir)
+	}
+}
+
+func TestPartialImport(t *testing.T) {
+	c := newCLI(t)
+	c.check(2, row+"\n{", "write")
+	r := c.check(2, "", "slice")
+	if r.out != row+"\n" || !strings.Contains(r.diag, "directory is not finalized") {
+		t.Fatal(r)
+	}
+	c.write(span)
+	r = c.check(2, "", "pay|auth")
+	if !strings.Contains(r.out, row) || !strings.Contains(r.out, span) {
+		t.Fatal(r)
+	}
+}
+
+func TestInputs(t *testing.T) {
+	c := newCLI(t)
+	root := c.env["DTEL_STORE"]
+	c.want(row, "", "pay")
+	a, b := filepath.Join(root, "01"), filepath.Join(root, "02")
+	for _, v := range []struct{ path, data string }{{a, row}, {b, span}} {
+		must(t, os.Rename(c.write(v.data), v.path))
+	}
+	must(t, os.Symlink(a, filepath.Join(root, "duplicate")))
+	input := filepath.Join(root, "03.ndjson")
+	must(t, os.WriteFile(input, []byte(row), 0600))
+	must(t, os.WriteFile(filepath.Join(root, "ignore.txt"), []byte("{"), 0600))
+	c.env["DTEL_DIR"] = b
+	c.want("", row+"\n"+span+"\n"+row+"\n", "pay|auth")
+	c.want("", row+"\n"+span+"\n", "--limit", "2", "pay|auth")
+	c.want("", span+"\n", "--service", "auth", ".*")
+	c.want("", span+"\n", "slice")
+	c.want(row, row+"\n", "-f", "-", "pay|auth")
+	c.want("", "", "search")
+	c.env["DTEL_INPUT"] = strings.Join([]string{b, a}, string(os.PathListSeparator))
+	c.want("", span+"\n"+row+"\n", "slice")
+	c.want("", row+"\n"+row+"\n", "-f", a, "slice", "--input", input)
+	c.want("", span+"\n", "slice", b)
+	c.want("", row+"\n", "-f", a, "pay|auth")
+	for _, args := range [][]string{
+		{"--store", root, "--debug", "--signal", "span", "slice"},
+		{"slice", "--signal", "span", "--store", root, "--debug"},
+		{"--debug", "--store=" + root, "slice", "--signal=span"},
+	} {
+		r := c.check(0, "", args...)
+		if r.out != span+"\n" || !strings.Contains(r.diag, input) {
+			t.Fatal(r)
+		}
+	}
+	compressed := filepath.Join(a, "logs.ndjson.zst")
+	r := c.check(0, "", "-f", b, "csv", "--input", compressed, "-f", "unopened", "--limit", "2", "--fields", "service", "--debug")
+	if r.out != "service\nauth\npay\n" || !strings.Contains(r.diag, compressed) || strings.Contains(r.diag, "unopened") {
+		t.Fatal(r)
+	}
+	dir := c.write("", "-f", compressed, "-f", b, "--limit", "2")
+	c.want("", row+"\n"+span+"\n", "slice", dir)
+}
+
+func TestSearch(t *testing.T) {
+	c := newCLI(t)
+	rows := span + "\n" + row + "\n" + row + "\n"
+	dir := c.write(rows)
+	c.env["DTEL_DIR"] = dir
+	const pattern = `(?i)"service":"(PAY|billing)"`
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--limit", "1", "-f", "-", pattern}, row + "\n"},
+		{[]string{"--input", filepath.Join(dir, "logs.ndjson.zst"), pattern}, strings.Repeat(row+"\n", 2)},
+		{[]string{"-f", dir, "--signal", "span", pattern}, ""},
+		{[]string{"-f", dir, "--service", "auth", "^\\{.*\"attr\":\\{\\}\\}$"}, span + "\n"},
+		{[]string{"-f", "-", "b\\\\\"\\\\nc"}, strings.Repeat(row+"\n", 2)},
+		{[]string{"-f", "-", ""}, rows},
+		{[]string{"-f", "-", "--regexp", "-missing"}, ""},
+		{[]string{"slice", "--regexp", pattern, "-"}, strings.Repeat(row+"\n", 2)},
+		{[]string{"csv", "--fields", "service", "--regexp", "\"k\":true", "-"}, "service\npay\npay\n"},
+	} {
+		c.want(rows, tc.want, tc.args...)
+	}
+	selected := c.write(rows, "--regexp", "^.*auth", "-")
+	c.want("", span+"\n", "slice", selected)
+}
+
+func TestSignalAndService(t *testing.T) {
+	c := newCLI(t)
+	const old = `{"v":1,"ts":"1","sig":"log","svc":"pay","res":{},"attr":{}}`
+	dir := c.write(old + "\n" + row + "\n" + span)
+	c.env["DTEL_SIGNAL"] = "log"
+	c.env["DTEL_SERVICE"] = "pay"
+	c.want("", old+"\n"+row+"\n", "-f", dir)
+	c.want("", span+"\n", "-f", dir, "--signal", "log,span", "--service", "auth")
+	c.want("", "signal,service\nlog,pay\nlog,pay\n", "csv", "--fields", "signal,service", dir)
+	c.want("", "sig,svc\nlog,pay\nlog,pay\n", "csv", "--fields", "sig,svc", dir)
+	c.check(2, "", "--sig", "log")
+	c.check(2, "", "--svc", "pay")
+}
+
+func TestEnvironment(t *testing.T) {
+	c := newCLI(t)
+	rows := row + "\n" + span + "\n" + row + "\n"
+	for key, value := range map[string]string{
+		"SIGNAL": "log", "SERVICE": "pay", "TRACE": "ABCDEF0123456789ABCDEF0123456789",
+		"TO": "2024-01-01T00:00:00.000000002Z", "REGEXP": "pay",
+	} {
+		c.env["DTEL_"+key] = value
+		c.want(rows, row+"\n"+row+"\n", "slice", "-")
+		delete(c.env, "DTEL_"+key)
+	}
+	c.env["DTEL_FROM"] = "2024-01-01T00:00:00.000000002Z"
+	c.env["DTEL_FIELDS"] = "signal,service"
+	c.env["DTEL_INPUT"] = "-"
+	c.env["DTEL_DEBUG"] = "true"
+	c.env["DTEL_LIMIT"] = "1"
+	c.want(rows, "signal,service\nspan,auth\n", "csv")
+	c.want(rows, "service\npay\n", "--from=", "csv", "--fields=service")
+	c.env["DTEL_REGEXP"] = "pay"
+	c.want(rows, row+"\n", "--from=")
+	c.env["DTEL_REGEXP"] = "["
+	c.env["DTEL_LIMIT"] = "invalid"
+	c.env["DTEL_INPUT"] = "missing"
+	c.env["DTEL_STORE"] = "other"
+	for _, args := range [][]string{
+		{"--from=", "--debug=false", "-f", "-", "--limit", "0", "pay"},
+		{"--debug=false", "slice", "--from=", "--limit=0", "--regexp=pay", "-"},
+		{"--limit=0", "slice", "--debug=false", "--from=", "--regexp=pay", "--input=-"},
+	} {
+		r := c.check(0, rows, args...)
+		if r.out != row+"\n"+row+"\n" || r.diag != "" {
+			t.Fatal(r)
+		}
+	}
+	if !strings.Contains(c.check(2, "", "slice").diag, "DTEL_LIMIT") {
+		t.Fatal("missing option name")
+	}
+	c.check(0, "", "-h")
+}
+
+func TestFilterAndTransform(t *testing.T) {
+	c := newCLI(t)
+	input := strings.Repeat(span+"\n"+row+"\n", 250)
+	dir := c.write(input, "--service", "pay", "--limit", "100", "-")
+	want := strings.Repeat(row+"\n", 100)
+	c.want("", want, "slice", "-f", dir)
+	fields := []string{"csv", "--fields", "ts,service,id"}
+	direct := c.check(0, input, append(fields, "--service", "pay", "--limit", "100", "-")...).out
+	if strings.Count(direct, "\n") != 101 {
+		t.Fatal("wrong CSV record count")
+	}
+	c.want(want, direct, append(fields, "-")...)
+	c.want("", direct, append(fields, "-f", dir)...)
+	c.want("", "signal\n", "csv", "--fields", "signal", "--service", "none")
+}
+
+func TestCSV(t *testing.T) {
+	c := newCLI(t)
+	delete(c.env, "DTEL_STORE")
+	text := c.check(0, row+"\n"+span, "csv", "--fields", "service,body,id,attr,nil,missing").out
+	records, err := csv.NewReader(strings.NewReader(text)).ReadAll()
+	must(t, err)
 	want := [][]string{
-		{"svc", "body", "id", "attr", "nil", "missing"},
+		{"service", "body", "id", "attr", "nil", "missing"},
 		{"pay", "a,\"b\"\nc", "9007199254740993", `{"k":true}`, "", ""},
 		{"auth", "", "", "{}", "", ""},
 	}
 	if !reflect.DeepEqual(records, want) {
 		t.Fatalf("%q", records)
 	}
-	if got := invoke(t, span, "csv", "--fields", "sig", "--svc", "pay"); got != "sig\n" {
+}
+
+func TestReadmeImport(t *testing.T) {
+	// Use the published example itself, without executing the README as a shell script.
+	doc, err := os.ReadFile("README.md")
+	must(t, err)
+	_, rest, ok := strings.Cut(string(doc), "dtel write --format otlp-json <<'EOF'\n")
+	packet, _, end := strings.Cut(rest, "\n    EOF\n")
+	if !ok || !end {
+		t.Fatal("missing README OTLP example")
+	}
+	c := newCLI(t)
+	dir := c.write(packet, "--format", "otlp-json")
+	if got := c.check(0, "", "--service", "checkout", "Payment timeout").out; !strings.Contains(got, "ERROR") {
 		t.Fatal(got)
+	}
+	rows := c.check(0, "", "--service", "checkout").out
+	if !strings.Contains(rows, `"signal":"log"`) || !strings.Contains(rows, `"service":"checkout"`) ||
+		strings.Contains(rows, `"sig":`) || strings.Contains(rows, `"svc":`) {
+		t.Fatalf("unexpected OTLP field names: %s", rows)
+	}
+	c.want(rows, "signal,service,body\nlog,checkout,Payment timeout\n", "csv", "--fields", "signal,service,body", "-")
+	c.want("", rows, "-f", dir, "--signal", "log")
+}
+
+func TestStructuredLog(t *testing.T) {
+	c := newCLI(t)
+	const input = `{"resourceLogs":[{"scopeLogs":[{"scope":{"name":"shop"},"logRecords":[{
+		"eventName":"payment","severityNumber":17,
+		"body":{"kvlistValue":{"values":[{"key":"details","value":{"arrayValue":{"values":[
+			{"boolValue":true},{"intValue":"42"},{"doubleValue":"NaN"},{"bytesValue":"AQI="}
+		]}}}]}}
+	}]}]}]}`
+	dir := c.write(input, "--format", "otlp-json")
+	c.want("", "name,scope,sev_num,ts_source\npayment,shop,17,receipt\n", "csv", "--fields", "name,scope,sev_num,ts_source", dir)
+	var r struct{ Body json.RawMessage }
+	must(t, json.Unmarshal([]byte(c.check(0, "", "slice", dir).out), &r))
+	if string(r.Body) != `{"details":[true,42,"NaN","AQI="]}` {
+		t.Fatalf("unexpected body %s", r.Body)
 	}
 }
 
-type brokenWriter struct{ err error }
-
-func (b brokenWriter) Write([]byte) (int, error) { return 0, b.err }
-
-func TestPipeErrors(t *testing.T) {
-	for _, args := range [][]string{{"slice", "-"}, {"-f", "-", "pay"}, {"csv", "--fields", "sig", "-"}} {
-		for _, e := range []error{syscall.EPIPE, syscall.ENOSPC} {
-			err := run(t.Context(), args, strings.NewReader(row), brokenWriter{e})
-			if e == syscall.EPIPE && err != nil || e != syscall.EPIPE && !errors.Is(err, e) {
-				t.Fatalf("%v: %v", args, err)
-			}
+func TestOTLPJSON(t *testing.T) {
+	const id = "abcdef0123456789abcdef0123456789"
+	const trace = `{"resourceSpans":[{"scopeSpans":[{"spans":[
+		{"name":"charge","traceId":"abcdef0123456789abcdef0123456789","spanId":"1234567890abcdef","startTimeUnixNano":"10","endTimeUnixNano":"15"},
+		{"name":"refund","startTimeUnixNano":"15","endTimeUnixNano":"20"}]}]}]}`
+	const metric = `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"orders","gauge":{"dataPoints":[{"timeUnixNano":"16","asInt":"9007199254740993"}]}}]}]}]}`
+	c := newCLI(t)
+	c.env["DTEL_FORMAT"] = "otlp-json"
+	dir := c.write(trace, "--limit", "1")
+	c.want("", "name,span_id,trace_id,duration_ns\ncharge,1234567890abcdef,"+id+",5\n", "csv", "--fields", "name,span_id,trace_id,duration_ns", dir)
+	path := filepath.Join(t.TempDir(), "metrics.json")
+	must(t, os.WriteFile(path, []byte(metric), 0600))
+	dir = c.write(trace, "--signal", "metric", "-f", "-", "-f", path)
+	c.want("", "name,val\norders,9007199254740993\n", "csv", "--fields", "name,val", dir)
+	dir = c.write(row, "--format", "ndjson")
+	c.want("", row+"\n", "-f", dir)
+	for _, bad := range []string{"{", row, trace + trace, strings.Replace(trace, id, "gg", 1), `{"resourceLogs":[],"resourceSpans":[]}`, strings.Repeat(" ", 4<<20+1)} {
+		r := c.check(2, bad, "write")
+		if _, err := os.Stat(filepath.Join(runPath(t, r), "manifest.json")); !os.IsNotExist(err) {
+			t.Fatal("sealed invalid input")
 		}
 	}
+	c.check(2, "", "write", "--format", "invalid")
 }
 
-func TestInvalidCLI(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "absent")
-	for _, args := range [][]string{
-		nil, {"--unknown"}, {"csv"}, {"--dir", dir}, {"slice", "-bogus"},
-		{"slice", "--trace", "abc"}, {"slice", "--to", "never"},
-		{"slice", "--to", "9999-12-01T00:00:00Z"}, {"slice", "--sig", "typo"},
-		{"slice", "--limit", "-1"}, {"slice", "--store", dir, "-"}, {"slice", dir}, {"slice", "--store", dir},
-		{"write", "--store", dir, "--sig", "typo"},
-		{"["}, {"--store", dir, "-f", "-", "pay"},
-		{"write", "--store", dir, "--regexp", "["}, {"csv", "--fields", "svc", "--regexp", "("},
-	} {
-		var out bytes.Buffer
-		if err := run(t.Context(), args, strings.NewReader(row), &out); err == nil || out.Len() != 0 {
-			t.Errorf("%v err=%v stdout=%q", args, err, out.String())
+func TestReports(t *testing.T) {
+	c := newCLI(t)
+	for _, code := range []int{0, 17} {
+		copyPath := filepath.Join(t.TempDir(), "job.json")
+		r := c.check(code, "", "--report-file", copyPath, "--", "/bin/sh", "-c", fmt.Sprintf("exit %d", code))
+		dir := runPath(t, r)
+		b, err := os.ReadFile(copyPath)
+		must(t, err)
+		var v struct {
+			Directory, Capture, ID string
+			Exit                   int `json:"exit_code"`
+		}
+		if json.Unmarshal(b, &v) != nil || v.Directory != dir || v.ID != filepath.Base(dir) || v.Exit != code || v.Capture != "complete" {
+			t.Fatal(string(b))
+		}
+		c.want("", string(b), "report", dir)
+		c.check(2, "", "--report-file", copyPath, "--", "true")
+		got, _ := os.ReadFile(copyPath)
+		if !bytes.Equal(b, got) {
+			t.Fatal("overwrote a report")
 		}
 	}
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Error("invalid flags created output")
+	dir := c.write(row + "\n" + span)
+	if got := c.check(0, "", "report", dir).out; !strings.Contains(got, `"logs":1,"spans":1`) || !strings.Contains(got, `"exit_code":null`) {
+		t.Fatal(got)
 	}
-	if got := invoke(t, "", "--help"); !strings.Contains(got, "slice") {
+	failed := c.check(2, "{", "write")
+	if got := c.check(2, "", "report", runPath(t, failed)).out; !strings.Contains(got, `"capture":"incomplete"`) {
 		t.Fatal(got)
 	}
 }
 
-func TestPartialImport(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "run")
-	err := run(t.Context(), []string{"write", "--store", dir}, strings.NewReader(row+"\n{"), io.Discard)
-	if err == nil {
-		t.Fatal("malformed input accepted")
+func TestDotnet(t *testing.T) {
+	if os.Getenv("DTEL_TEST_DOTNET") != "1" {
+		t.Skip("set DTEL_TEST_DOTNET=1 with the .NET 11 SDK")
 	}
-	var out bytes.Buffer
-	err = run(t.Context(), []string{"slice", "--store", dir}, strings.NewReader(""), &out)
-	if !errors.Is(err, telemetry.ErrIncomplete) || out.String() != row+"\n" {
-		t.Fatal(out.String(), err)
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), "dotnet", "publish", "testdata/dotnet", "--artifacts-path", dir, "-o", filepath.Join(dir, "app"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
 	}
-}
-
-func TestFilterAndTransform(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "selected")
-	input := strings.Repeat(span+"\n"+row+"\n", 250)
-	writeRun(t, dir, input, "--svc", "pay", "--limit", "100", "-")
-	want := strings.Repeat(row+"\n", 100)
-	if got := invoke(t, "", "slice", "-f", dir); got != want {
-		t.Fatal("write did not store the first 100 matches")
+	c := newCLI(t)
+	r := c.check(0, "", "--", "dotnet", filepath.Join(dir, "app", "Producer.dll"))
+	if !strings.Contains(r.diag, "logs=1 spans=1 metrics=1 rejected=0") {
+		t.Fatal(r)
 	}
-	fields := []string{"csv", "--fields", "ts,svc,id"}
-	direct := invoke(t, input, append(fields, "--svc", "pay", "--limit", "100", "-")...)
-	piped := invoke(t, want, append(fields, "-")...)
-	indexed := invoke(t, "", append(fields, "-f", dir)...)
-	if direct != piped || direct != indexed || strings.Count(direct, "\n") != 101 {
-		t.Fatal("projection differs across inputs")
+	c.want("", "name\ncheckout\n", "csv", "--signal", "span", "--service", "checkout", "--fields", "name")
+	c.want("", "name,val\norders,1\n", "csv", "--signal", "metric", "--fields", "name,val")
+	if !strings.Contains(c.check(0, "", "--signal", "log").out, "payment failed") {
+		t.Fatal("missing log")
 	}
 }
 
-func TestCommandFailure(t *testing.T) {
-	// Re-enter the actual CLI to test stderr and exit status without a shell.
-	if os.Getenv("DTEL_TEST_SUBPROCESS") == "1" {
-		os.Args = []string{"dtel", "slice", "-"}
-		main()
-		return
+// Run in the wrapped process. Write a timestamp just before exiting so the
+// benchmark can include child teardown, HTTP drain and report publication.
+func TestLoadProducer(t *testing.T) {
+	n, err := strconv.Atoi(os.Getenv("DTEL_TEST_ROWS"))
+	if err != nil {
+		t.Skip("benchmark child only")
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestCommandFailure$")
-	cmd.Env = append(os.Environ(), "DTEL_TEST_SUBPROCESS=1")
-	cmd.Stdin = strings.NewReader("invalid\n")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if err == nil || cmd.ProcessState.ExitCode() != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "line 1") {
-		t.Fatalf("err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	batch := make([]*logs.LogRecord, 1000)
+	for i := range batch {
+		batch[i] = &logs.LogRecord{TimeUnixNano: uint64(i + 1), Body: &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: "checkout"}}}
 	}
+	data := &logs.LogsData{ResourceLogs: []*logs.ResourceLogs{{ScopeLogs: []*logs.ScopeLogs{{LogRecords: batch}}}}}
+	body, err := proto.Marshal(data)
+	must(t, err)
+	for i := 0; i < n; i += len(batch) {
+		resp, err := http.Post(os.Getenv("DTEL_ENDPOINT")+"/v1/logs", "application/x-protobuf", bytes.NewReader(body))
+		must(t, err)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatal(resp.Status)
+		}
+	}
+	fmt.Println(time.Now().UnixNano())
+	os.Exit(0)
 }
 
-func TestSearch(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "run")
-	rows := span + "\n" + row + "\n" + row + "\n"
-	writeRun(t, dir, rows, "-")
-	t.Setenv("DTEL_DIR", dir)
-	const pattern = `(?i)"svc":"(PAY|billing)"`
-	for _, tc := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"stdin", []string{"--limit", "1", "-f", "-", pattern}, row + "\n"},
-		{"compressed", []string{"--input", filepath.Join(dir, "logs.ndjson.zst"), pattern}, strings.Repeat(row+"\n", 2)},
-		{"signal", []string{"-f", dir, "--sig", "span", pattern}, ""},
-		{"directory", []string{"-f", dir, "--svc", "auth", `^\{.*"attr":\{\}\}$`}, span + "\n"},
-		{"escaped JSON", []string{"-f", "-", `b\\"\\nc`}, strings.Repeat(row+"\n", 2)},
-		{"empty pattern", []string{"-f", "-", ""}, rows},
-		{"leading dash", []string{"-f", "-", "--regexp", "-missing"}, ""},
-		{"slice", []string{"slice", "--regexp", pattern, "-"}, strings.Repeat(row+"\n", 2)},
-		{"csv", []string{"csv", "--fields", "svc", "--regexp", `"k":true`, "-"}, "svc\npay\npay\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := invoke(t, rows, tc.args...); got != tc.want {
-				t.Fatalf("got %q, want %q", got, tc.want)
+func BenchmarkCapture(b *testing.B) {
+	n := 10000
+	if s := os.Getenv("DTEL_BENCH_ROWS"); s != "" {
+		var err error
+		n, err = strconv.Atoi(s)
+		if err != nil || n <= 0 || n%1000 != 0 {
+			b.Fatal("DTEL_BENCH_ROWS must be a positive multiple of 1000")
+		}
+	}
+	var latencies []int64
+	var size int64
+	c := newCLI(b)
+	c.env["DTEL_TEST_ROWS"] = strconv.Itoa(n)
+	for b.Loop() {
+		r := c.check(0, "", "--", os.Args[0], "-test.run=^TestLoadProducer$")
+		end := time.Now().UnixNano()
+		before, err := strconv.ParseInt(strings.TrimSpace(r.out), 10, 64)
+		if err != nil {
+			b.Fatal(err)
+		}
+		latencies = append(latencies, end-before)
+		b.StopTimer()
+		dir := runPath(b, r)
+		report := c.check(0, "", "report", dir)
+		var fields struct{ Logs int }
+		if json.Unmarshal([]byte(report.out), &fields) != nil || fields.Logs != n {
+			b.Fatal(report)
+		}
+		info, err := os.Stat(filepath.Join(dir, "logs.ndjson.zst"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		size = info.Size()
+		if err = os.RemoveAll(dir); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+	}
+	slices.Sort(latencies)
+	b.ReportMetric(float64(size)/float64(n), "compressed-B/row")
+	b.ReportMetric(float64(b.N)*float64(n)/b.Elapsed().Seconds(), "rows/s")
+	b.ReportMetric(float64(latencies[(len(latencies)-1)/2])/1e6, "tail-p50-ms")
+	b.ReportMetric(float64(latencies[(len(latencies)*95-1)/100])/1e6, "tail-p95-ms")
+}
+
+func TestHooks(t *testing.T) {
+	c := newCLI(t)
+	dir := t.TempDir()
+	c.env["DTEL_HOOKS"] = dir
+	log := filepath.Join(t.TempDir(), "sequence")
+	c.env["TEST_LOG"] = log
+	script := func(name, body string) {
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0700))
+	}
+	script("pre-start", `test -x "$DTEL_BIN" && test -n "$DTEL_ENDPOINT"
+echo pre >> "$TEST_LOG"`)
+	script("after-start", `echo started >> "$TEST_LOG"
+while [ ! -f "$DTEL_DIR/manifest.json" ]; do sleep 0.02; done
+echo sealed >> "$TEST_LOG"`)
+	script("after-exit", `test ! -e "$DTEL_DIR/manifest.json"
+echo "exit=$DTEL_EXIT_CODE" >> "$TEST_LOG"`)
+	r := c.check(17, "", "--", "/bin/sh", "-c", `while ! grep -q started "$TEST_LOG"; do sleep 0.02; done
+echo main >> "$TEST_LOG"
+exit 17`)
+	b, err := os.ReadFile(log)
+	if err != nil || string(b) != "pre\nstarted\nmain\nexit=17\nsealed\n" {
+		t.Fatal(string(b), r)
+	}
+	script("pre-start", "exit 42")
+	r = c.check(2, "", "--", "echo", "never")
+	if r.out != "" || !strings.Contains(r.diag, "pre-start hook") || !strings.Contains(r.diag, "exit=not-started") {
+		t.Fatal(r)
+	}
+	script("pre-start", "sleep 10")
+	r = c.check(2, "", "--hook-timeout", "40ms", "--", "true")
+	if !strings.Contains(r.diag, "timed out") {
+		t.Fatal(r)
+	}
+	script("pre-start", "exit 0")
+	script("after-exit", "exit 9")
+	for _, code := range []int{0, 17} {
+		expected := code
+		if code == 0 {
+			expected = 2
+		}
+		r = c.check(expected, "", "--", "/bin/sh", "-c", fmt.Sprintf("exit %d", code))
+		if !strings.Contains(r.diag, "after-exit hook") || !strings.Contains(c.check(0, "", "report", runPath(t, r)).out, `"hook_failed":true`) {
+			t.Fatal(r)
+		}
+	}
+	c.check(2, "", "--hooks", dir, "slice")
+	c.check(2, "", "--hook-timeout", "0", "--", "true")
+}
+
+func TestFollowAndCompact(t *testing.T) {
+	c := newCLI(t)
+	dir := t.TempDir()
+	c.env["DTEL_ID"] = "parent"
+	c.env["DTEL_TEST_EXIT"] = "0"
+	c.env["DTEL_HOOKS"] = dir
+	snapshots := filepath.Join(dir, "snapshots")
+	c.env["SNAPSHOTS"] = snapshots
+	// Enter the same Go test binary through main again from the real hook.
+	if err := os.WriteFile(filepath.Join(dir, "after-start"), []byte(`#!/bin/sh
+export DTEL_TEST_ROLE=cli
+exec "$DTEL_BIN" compact --follow > "$SNAPSHOTS"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "after-exit"), []byte(`#!/bin/sh
+while ! grep -q '"metrics":2' "$SNAPSHOTS"; do sleep 0.02; done
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := c.check(0, "", "--", os.Args[0], "-test.run=^TestProducer$")
+	run := runPath(t, r)
+	b, err := os.ReadFile(snapshots)
+	must(t, err)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) < 2 || !strings.Contains(lines[0], "running") || !strings.Contains(lines[len(lines)-1], `"span_errors":1`) {
+		t.Fatal(lines)
+	}
+	c.want("", lines[len(lines)-1]+"\n", "compact", run)
+	c.want("", c.check(0, "", "slice", run).out, "slice", "--follow", run)
+	bad := runPath(t, c.check(2, row+"\n{", "write"))
+	c.check(2, "", "compact", "--follow", "--idle-timeout", "120ms", bad)
+	c.check(2, "", "slice", "--follow", "-")
+	c.check(2, "", "slice", "--follow", "--idle-timeout", "0s", run)
+}
+
+func TestSubmit(t *testing.T) {
+	c := newCLI(t)
+	c.env["DTEL_ID"] = "parent"
+	c.env["DTEL_TEST_EXIT"] = "0"
+	c.env["OTEL_EXPORTER_OTLP_HEADERS"] = "authorization=Bearer%20private"
+	args := []string{"--", os.Args[0], "-test.run=^TestProducer$"}
+	plain := runPath(t, c.check(0, "", args...))
+	if _, err := os.Stat(filepath.Join(plain, "requests.otlp")); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	dir := runPath(t, c.check(0, "", append([]string{"--preserve-otlp"}, args...)...))
+	// Replay into a second wrapper and compare the resulting records.
+	c.env["TEST_ARCHIVE"] = dir
+	replayed := runPath(t, c.check(0, "", "--", "/bin/sh", "-c",
+		`DTEL_TEST_ROLE=cli "$DTEL_BIN" submit --endpoint "$DTEL_ENDPOINT" "$TEST_ARCHIVE"`))
+	c.want("", c.check(0, "", "slice", dir).out, "slice", replayed)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer private" || r.Header.Get("Content-Type") != "application/x-protobuf" {
+			t.Error("bad replay headers")
+		}
+		data, err := io.ReadAll(r.Body)
+		if err != nil || len(data) == 0 {
+			t.Error("empty replay")
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/partial/"):
+			w.Write([]byte{10, 2, 8, 1})
+		case strings.HasPrefix(r.URL.Path, "/fail/"):
+			w.WriteHeader(503)
+		case strings.HasPrefix(r.URL.Path, "/redirect/"):
+			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+		case r.URL.Path == "/v1/logs":
+			if !bytes.Contains(data, []byte("hello")) {
+				t.Error("logs")
 			}
-		})
+		case r.URL.Path == "/v1/traces":
+			if !bytes.Contains(data, []byte("charge")) {
+				t.Error("traces")
+			}
+		case r.URL.Path == "/v1/metrics":
+			if !bytes.Contains(data, []byte("orders")) {
+				t.Error("metrics")
+			}
+		default:
+			t.Error(r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	c.check(2, "", "submit", "--endpoint", server.URL, plain)
+	c.check(2, "", "submit", "--endpoint", server.URL)
+	c.env["DTEL_ENDPOINT"] = server.URL
+	c.want("", "", "submit", dir)
+	if calls.Load() != 3 {
+		t.Fatal(calls.Load())
 	}
-	selected := filepath.Join(t.TempDir(), "selected")
-	writeRun(t, selected, rows, "--regexp", `^.*auth`, "-")
-	if got := invoke(t, "", "slice", "-f", selected); got != span+"\n" {
+	for _, path := range []string{"/partial", "/fail", "/redirect"} {
+		r := c.check(2, "", "submit", "--endpoint", server.URL+path, dir)
+		if strings.Contains(r.diag, "private") {
+			t.Fatal("header leaked")
+		}
+	}
+	if calls.Load() != 6 {
+		t.Fatal(calls.Load())
+	}
+	must(t, os.Truncate(filepath.Join(dir, "requests.otlp"), 1))
+	c.check(2, "", "submit", dir)
+	if calls.Load() != 6 {
+		t.Fatal("submitted damaged data")
+	}
+}
+
+// External tools run only in the opt-in integration job. Their input comes
+// from dtel's main just as it would in a CI reporting step.
+func TestDestinations(t *testing.T) {
+	if os.Getenv("DTEL_TEST_EXPORTS") != "1" {
+		t.Skip("set DTEL_TEST_EXPORTS=1 with DuckDB, SQLite and PostgreSQL on PATH")
+	}
+	c := newCLI(t)
+	dir := t.TempDir()
+	const columns = "ts,service,id,body"
+	data := c.check(0, row, "csv", "--fields", columns, "-").out
+	must(t, os.WriteFile(filepath.Join(dir, "records.csv"), []byte(data), 0600))
+	tool := func(name, input string, args ...string) string {
+		cmd := exec.CommandContext(t.Context(), name, args...)
+		cmd.Dir = dir
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v: %s", name, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	// Keep timestamps and 64-bit IDs as text in every destination.
+	want := "1704067200000000001|pay|9007199254740993|a,\"b\"\nc"
+	if got := tool("sqlite3", ".import --csv records.csv logs\nselect * from logs;\n", ":memory:"); got != want {
+		t.Fatal(got)
+	}
+	tool("duckdb", "", ":memory:", "-c", "COPY (SELECT * FROM read_csv('records.csv',header=true,all_varchar=true)) TO 'records.parquet' (FORMAT PARQUET)")
+	if got := tool("duckdb", "", ":memory:", "-noheader", "-list", "-c", "SELECT * FROM 'records.parquet'"); got != want {
+		t.Fatal(got)
+	}
+	// Private socket only. Do not contact a developer's existing server.
+	pg := filepath.Join(dir, "db")
+	tool("initdb", "", "-D", pg, "-U", "dtel", "-A", "trust", "--no-locale", "-E", "UTF8")
+	tool("pg_ctl", "", "-D", pg, "-l", filepath.Join(dir, "pg.log"), "-o", "-c listen_addresses='' -k .", "-w", "start")
+	defer tool("pg_ctl", "", "-D", pg, "-m", "fast", "-w", "stop")
+	sql := `CREATE TEMP TABLE logs(ts text,service text,id text,body text);
+\copy logs FROM 'records.csv' WITH (FORMAT csv, HEADER true)
+SELECT * FROM logs;
+`
+	if got := tool("psql", sql, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", pg, "-U", "dtel", "postgres"); got != want {
 		t.Fatal(got)
 	}
 }
 
-func TestShortSearch(t *testing.T) {
-	t.Setenv("DTEL_DIR", "")
-	hit := strings.Replace(row, "pay", "ERROR", 1)
-	input := row + "\n" + hit + "\n"
-	if got := invoke(t, input, "-f", "-", "ERROR"); got != hit+"\n" {
-		t.Fatal(got)
+func TestMarkerAndRunSelection(t *testing.T) {
+	c := newCLI(t)
+	c.env["TEST_BINARY"] = os.Args[0]
+	r := c.check(0, "", "--", "/bin/sh", "-ec", `
+ export DTEL_TEST_ROLE=cli
+ parent=$("$TEST_BINARY" mark --traceparent "checkout start")
+ echo "$parent"
+ id=$(echo "$parent" | cut -d- -f2)
+ "$TEST_BINARY" mark --trace "$id" "checkout end"
+ `)
+	parts := strings.Split(strings.TrimSpace(r.out), "-")
+	if len(parts) != 4 || parts[0] != "00" || len(parts[1]) != 32 || len(parts[2]) != 16 || parts[3] != "01" {
+		t.Fatal(r)
 	}
-	dir := filepath.Join(t.TempDir(), "run")
-	writeRun(t, dir, input, "-")
-	t.Setenv("DTEL_STORE", filepath.Dir(dir))
-	if got := invoke(t, "", `(?i)err(or|s)`); got != hit+"\n" {
-		t.Fatal(got)
+	dir := runPath(t, r)
+	files, err := os.ReadDir(filepath.Join(dir, "markers"))
+	if err != nil || len(files) != 2 {
+		t.Fatal(files, err)
 	}
-	var out bytes.Buffer
-	if err := run(t.Context(), []string{"["}, strings.NewReader(input), &out); err == nil || out.Len() != 0 {
-		t.Fatal(err, out.String())
+	for _, f := range files {
+		b, err := os.ReadFile(filepath.Join(dir, "markers", f.Name()))
+		if err != nil || !strings.Contains(string(b), parts[1]) {
+			t.Fatal(string(b), err)
+		}
 	}
+	c.check(2, "", "mark", "no parent")
+	c.check(2, "", "--run-id", "../bad", "report")
+	run := c.write(row)
+	id := filepath.Base(run)
+	c.want("", row+"\n", "--run-id", id)
+	c.want("", c.check(0, "", "report", run).out, "report", "--run-id", id)
+	c.env["DTEL_RUN_ID"] = id
+	c.want("", row+"\n", "slice")
+	c.want(span, span+"\n", "slice", "-")
 }

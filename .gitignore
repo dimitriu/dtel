@@ -1,0 +1,6 @@
+/dtel
+/dist/
+/coverage.out
+/testdata/dotnet/bin/
+/testdata/dotnet/obj/
+.DS_Store
