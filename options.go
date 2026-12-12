@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -15,16 +17,20 @@ import (
 const usage = `usage: dtel [options] PATTERN
        dtel [options] slice [FILE | -]
        dtel [options] csv --fields LIST [FILE | -]
-       dtel [options] write --dir NEW [FILE | -]
-       dtel [--debug] [--dir NEW] [--] PROGRAM [ARG ...]
+       dtel [options] write [FILE | -]
+       dtel [--debug] [--store ROOT] [--] PROGRAM [ARG ...]
 
-A single bare argument searches all archives in DTEL_STORE using a Go
-regexp on each raw JSON line. Without DTEL_STORE, search your temporary
-dtel runs. Use -f - for stdin. Use (?i) for case-insensitive matches.
+A bare pattern searches the store using a Go regexp on each NDJSON line.
+Use -f - for stdin. Use (?i) for case-insensitive matches.
+
+Explicit command-line arguments override environment variables.
+Each option uses DTEL_<NAME>, e.g. --limit overrides DTEL_LIMIT.
+The store defaults to $TMPDIR or /tmp. Capture and write always create
+<store>/<run-id> and print its path to stderr. Use -f for a specific run.
 
 Global options (also accepted immediately after a built-in command)
   -f, --input PATH   file, run directory, or - for stdin. Repeat in order.
-  --dir DIR          read one run, or create a new run for write or PROGRAM
+  --store ROOT       archive root for new runs and archive discovery
   --debug            print execution and input diagnostics to stderr
   -h, --help         print this help
 
@@ -37,25 +43,27 @@ Record filters
   --limit N          maximum matches across all inputs (0 = all)
   --regexp PATTERN   explicit pattern, also usable on slice, csv and write
 
-slice and csv default to DTEL_DIR or stdin. write imports stdin by default.
+DTEL_INPUT is a colon-separated list. Explicit inputs replace the list.
+slice and csv use the current run, configured store or stdin. write defaults
+to stdin. Boolean defaults such as DTEL_DEBUG=true accept --debug=false.
 Use dtel -- PROGRAM to force execution. Program arguments pass through.
 Paths starting with /, ./ or ../ run directly. For patterns that look like
 commands, flags or paths, use --regexp PATTERN.
 
 Examples:
   dtel 'ERROR'
-  dtel --dir run --sig log '(?i)timeout|refused'
+  dtel -f run --sig log '(?i)timeout|refused'
   dtel -f a.ndjson -f b.ndjson.zst --limit 10 'timeout'
-  dtel --debug --dir run ./integration.sh
-  dtel --dir run slice --sig span | dtel -f - csv --fields ts,svc,name
+  dtel --debug --store runs ./integration.sh
+  dtel -f run slice --sig span | dtel -f - csv --fields ts,svc,name
 `
 
 type options struct {
-	command, dir, fields string
-	inputs, program      []string
-	query                telemetry.Query
-	debug, help          bool
-	stderr               io.Writer
+	command, store, fields     string
+	inputs, program            []string
+	query                      telemetry.Query
+	debug, help, explicitStore bool
+	stderr                     io.Writer
 }
 
 func (o *options) debugf(format string, args ...any) {
@@ -65,7 +73,7 @@ func (o *options) debugf(format string, args ...any) {
 }
 
 // Only parse a second set of flags for a known built-in. In particular,
-// never interpret a program's own --dir, --help or --debug flags.
+// never interpret a program's own --store, --help or --debug flags.
 func (o *options) parse(args []string) error {
 	var sigs, from, to string
 	q := &o.query
@@ -80,14 +88,16 @@ func (o *options) parse(args []string) error {
 	}
 	fs.Func("input", "input path", add)
 	fs.Func("f", "input path", add)
-	fs.Func("dir", "run directory", func(dir string) error {
-		if dir == "" || o.dir != "" {
-			return errors.New("expected one nonempty directory")
+	fs.Func("store", "archive root", func(store string) error {
+		if store == "" || o.store != "" {
+			return errors.New("expected one nonempty store")
 		}
-		o.dir = dir
+		o.store = store
 		return nil
 	})
 	fs.BoolVar(&o.debug, "debug", false, "diagnostics")
+	fs.BoolVar(&o.help, "help", false, "show help")
+	fs.BoolVar(&o.help, "h", false, "show help")
 	fs.StringVar(&sigs, "sig", "", "signals")
 	fs.StringVar(&q.Service, "svc", "", "service")
 	fs.StringVar(&q.TraceID, "trace", "", "trace ID")
@@ -106,15 +116,7 @@ func (o *options) parse(args []string) error {
 		return nil
 	}
 	fs.Func("regexp", "pattern", setPattern)
-	parse := func(a []string) error {
-		err := fs.Parse(a)
-		if errors.Is(err, flag.ErrHelp) {
-			o.help = true
-			return nil
-		}
-		return err
-	}
-	if err := parse(args); err != nil || o.help {
+	if err := fs.Parse(args); err != nil || o.help {
 		return err
 	}
 	rest := fs.Args()
@@ -124,16 +126,13 @@ func (o *options) parse(args []string) error {
 	case forced && len(rest) == 0:
 		return errors.New("expected a program after --")
 	case len(rest) == 0:
-		if q.Match == nil {
-			return errors.New(strings.TrimSpace(usage))
-		}
 		o.command = "match"
 	case !forced && (rest[0] == "slice" || rest[0] == "csv" || rest[0] == "write"):
 		o.command = rest[0]
 		if o.command == "csv" {
 			fs.StringVar(&o.fields, "fields", "", "CSV fields")
 		}
-		if err := parse(rest[1:]); err != nil || o.help {
+		if err := fs.Parse(rest[1:]); err != nil || o.help {
 			return err
 		}
 		if fs.NArg() > 1 || (fs.NArg() > 0 && len(o.inputs) > 0) {
@@ -146,13 +145,13 @@ func (o *options) parse(args []string) error {
 		}
 	case !forced && len(rest) == 1 && !programPath(rest[0]):
 		o.command = "match"
-		if err := setPattern(rest[0]); err != nil {
+		if err := fs.Set("regexp", rest[0]); err != nil {
 			return err
 		}
 	default:
 		var invalid string
 		fs.Visit(func(f *flag.Flag) {
-			if f.Name != "dir" && f.Name != "debug" {
+			if !wrapperOption(f.Name) {
 				invalid = f.Name
 			}
 		})
@@ -160,16 +159,19 @@ func (o *options) parse(args []string) error {
 			return fmt.Errorf("-%s cannot be used to wrap a program", invalid)
 		}
 		o.program = rest
-		return nil
 	}
-	if o.command == "write" && o.dir == "" {
-		return errors.New("write requires --dir NEW")
+	o.explicitStore = o.store != ""
+	if o.command != "write" && o.explicitStore && len(o.inputs) > 0 {
+		return errors.New("choose --store or input paths")
+	}
+	if err := o.environment(fs); err != nil || o.help || len(o.program) > 0 {
+		return err
+	}
+	if o.command == "match" && q.Match == nil {
+		return errors.New(strings.TrimSpace(usage))
 	}
 	if o.command == "csv" && o.fields == "" {
 		return errors.New("csv requires --fields")
-	}
-	if o.command != "write" && o.dir != "" && len(o.inputs) > 0 {
-		return errors.New("choose --dir or input paths")
 	}
 	if sigs != "" {
 		q.Signals = strings.Split(sigs, ",")
@@ -202,4 +204,53 @@ func bound(s string) (*int64, error) {
 		return nil, fmt.Errorf("timestamp outside Unix nanosecond range: %s", s)
 	}
 	return &ns, nil
+}
+
+func wrapperOption(name string) bool {
+	switch name {
+	case "store", "debug", "help", "h":
+		return true
+	}
+	return false
+}
+
+// Apply defaults after parsing both flag positions. Explicit false, zero,
+// empty strings and positional inputs must win even over malformed defaults.
+func (o *options) environment(fs *flag.FlagSet) error {
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	if explicit["h"] {
+		explicit["help"] = true
+	}
+	var err error
+	fs.VisitAll(func(f *flag.Flag) {
+		name := f.Name
+		if err != nil || explicit[name] || name == "h" || name == "f" {
+			return
+		}
+		if len(o.program) > 0 && !wrapperOption(name) {
+			return
+		}
+		key := "DTEL_" + strings.ToUpper(name)
+		v := os.Getenv(key)
+		if v == "" {
+			return
+		}
+		if name == "input" {
+			if len(o.inputs) > 0 || (o.explicitStore && o.command != "write") {
+				return
+			}
+			for _, path := range filepath.SplitList(v) {
+				if err = f.Value.Set(path); err != nil {
+					break
+				}
+			}
+		} else {
+			err = f.Value.Set(v)
+		}
+		if err != nil {
+			err = fmt.Errorf("%s: %w", key, err)
+		}
+	})
+	return err
 }

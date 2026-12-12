@@ -28,20 +28,34 @@ func invoke(t *testing.T, input string, args ...string) string {
 	return out.String()
 }
 
+// Give fixtures stable names so archive ordering is deterministic.
+func writeRun(t *testing.T, dir, input string, args ...string) {
+	t.Helper()
+	root := t.TempDir()
+	if got := invoke(t, input, append([]string{"write", "--store", root}, args...)...); got != "" {
+		t.Fatal(got)
+	}
+	runs, err := os.ReadDir(root)
+	if err != nil || len(runs) != 1 || len(runs[0].Name()) != 32 {
+		t.Fatal(runs, err)
+	}
+	if err := os.Rename(filepath.Join(root, runs[0].Name()), dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCLI(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "run")
 	rows := row + "\n" + span + "\n"
 	t.Setenv("DTEL_DIR", "")
-	if got := invoke(t, rows, "write", "--dir", dir); got != "" {
-		t.Fatal(got)
-	}
+	writeRun(t, dir, rows)
 	filters := []string{
 		"slice", "--svc", "pay", "--sig", "log,span",
 		"--trace", "ABCDEF0123456789ABCDEF0123456789",
 		"--from", "2024-01-01T00:00:00.000000001Z",
 		"--to", "2024-01-01T00:00:00.000000002Z",
 	}
-	for _, source := range [][]string{{"-"}, {"--dir", dir}, {filepath.Join(dir, "logs.ndjson.zst")}} {
+	for _, source := range [][]string{{"-"}, {"-f", dir}, {filepath.Join(dir, "logs.ndjson.zst")}} {
 		got := invoke(t, rows, append(filters, source...)...)
 		if got != row+"\n" {
 			t.Errorf("input %v got %q", source, got)
@@ -103,13 +117,13 @@ func TestPipeErrors(t *testing.T) {
 func TestInvalidCLI(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "absent")
 	for _, args := range [][]string{
-		nil, {"--unknown"}, {"csv"}, {"write"}, {"slice", "-bogus"},
+		nil, {"--unknown"}, {"csv"}, {"--dir", dir}, {"slice", "-bogus"},
 		{"slice", "--trace", "abc"}, {"slice", "--to", "never"},
 		{"slice", "--to", "9999-12-01T00:00:00Z"}, {"slice", "--sig", "typo"},
-		{"slice", "--limit", "-1"}, {"slice", "--dir", dir, "-"}, {"slice", dir}, {"slice", "--dir", dir},
-		{"write", "--dir", dir, "--sig", "typo"},
-		{"["}, {"--dir", dir, "-f", "-", "pay"},
-		{"write", "--dir", dir, "--regexp", "["}, {"csv", "--fields", "svc", "--regexp", "("},
+		{"slice", "--limit", "-1"}, {"slice", "--store", dir, "-"}, {"slice", dir}, {"slice", "--store", dir},
+		{"write", "--store", dir, "--sig", "typo"},
+		{"["}, {"--store", dir, "-f", "-", "pay"},
+		{"write", "--store", dir, "--regexp", "["}, {"csv", "--fields", "svc", "--regexp", "("},
 	} {
 		var out bytes.Buffer
 		if err := run(t.Context(), args, strings.NewReader(row), &out); err == nil || out.Len() != 0 {
@@ -126,12 +140,12 @@ func TestInvalidCLI(t *testing.T) {
 
 func TestPartialImport(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "run")
-	err := run(t.Context(), []string{"write", "--dir", dir}, strings.NewReader(row+"\n{"), io.Discard)
+	err := run(t.Context(), []string{"write", "--store", dir}, strings.NewReader(row+"\n{"), io.Discard)
 	if err == nil {
 		t.Fatal("malformed input accepted")
 	}
 	var out bytes.Buffer
-	err = run(t.Context(), []string{"slice", "--dir", dir}, strings.NewReader(""), &out)
+	err = run(t.Context(), []string{"slice", "--store", dir}, strings.NewReader(""), &out)
 	if !errors.Is(err, telemetry.ErrIncomplete) || out.String() != row+"\n" {
 		t.Fatal(out.String(), err)
 	}
@@ -140,15 +154,15 @@ func TestPartialImport(t *testing.T) {
 func TestFilterAndTransform(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "selected")
 	input := strings.Repeat(span+"\n"+row+"\n", 250)
-	invoke(t, input, "write", "--dir", dir, "--svc", "pay", "--limit", "100", "-")
+	writeRun(t, dir, input, "--svc", "pay", "--limit", "100", "-")
 	want := strings.Repeat(row+"\n", 100)
-	if got := invoke(t, "", "slice", "--dir", dir); got != want {
+	if got := invoke(t, "", "slice", "-f", dir); got != want {
 		t.Fatal("write did not store the first 100 matches")
 	}
 	fields := []string{"csv", "--fields", "ts,svc,id"}
 	direct := invoke(t, input, append(fields, "--svc", "pay", "--limit", "100", "-")...)
 	piped := invoke(t, want, append(fields, "-")...)
-	indexed := invoke(t, "", append(fields, "--dir", dir)...)
+	indexed := invoke(t, "", append(fields, "-f", dir)...)
 	if direct != piped || direct != indexed || strings.Count(direct, "\n") != 101 {
 		t.Fatal("projection differs across inputs")
 	}
@@ -176,7 +190,7 @@ func TestCommandFailure(t *testing.T) {
 func TestSearch(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "run")
 	rows := span + "\n" + row + "\n" + row + "\n"
-	invoke(t, rows, "write", "--dir", dir, "-")
+	writeRun(t, dir, rows, "-")
 	t.Setenv("DTEL_DIR", dir)
 	const pattern = `(?i)"svc":"(PAY|billing)"`
 	for _, tc := range []struct {
@@ -186,8 +200,8 @@ func TestSearch(t *testing.T) {
 	}{
 		{"stdin", []string{"--limit", "1", "-f", "-", pattern}, row + "\n"},
 		{"compressed", []string{"--input", filepath.Join(dir, "logs.ndjson.zst"), pattern}, strings.Repeat(row+"\n", 2)},
-		{"signal", []string{"--dir", dir, "--sig", "span", pattern}, ""},
-		{"directory", []string{"--dir", dir, "--svc", "auth", `^\{.*"attr":\{\}\}$`}, span + "\n"},
+		{"signal", []string{"-f", dir, "--sig", "span", pattern}, ""},
+		{"directory", []string{"-f", dir, "--svc", "auth", `^\{.*"attr":\{\}\}$`}, span + "\n"},
 		{"escaped JSON", []string{"-f", "-", `b\\"\\nc`}, strings.Repeat(row+"\n", 2)},
 		{"empty pattern", []string{"-f", "-", ""}, rows},
 		{"leading dash", []string{"-f", "-", "--regexp", "-missing"}, ""},
@@ -201,8 +215,8 @@ func TestSearch(t *testing.T) {
 		})
 	}
 	selected := filepath.Join(t.TempDir(), "selected")
-	invoke(t, rows, "write", "--dir", selected, "--regexp", `^.*auth`, "-")
-	if got := invoke(t, "", "slice", "--dir", selected); got != span+"\n" {
+	writeRun(t, selected, rows, "--regexp", `^.*auth`, "-")
+	if got := invoke(t, "", "slice", "-f", selected); got != span+"\n" {
 		t.Fatal(got)
 	}
 }
@@ -215,7 +229,7 @@ func TestShortSearch(t *testing.T) {
 		t.Fatal(got)
 	}
 	dir := filepath.Join(t.TempDir(), "run")
-	invoke(t, input, "write", "--dir", dir, "-")
+	writeRun(t, dir, input, "-")
 	t.Setenv("DTEL_STORE", filepath.Dir(dir))
 	if got := invoke(t, "", `(?i)err(or|s)`); got != hit+"\n" {
 		t.Fatal(got)

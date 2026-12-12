@@ -46,7 +46,7 @@ func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.W
 	}
 	if len(o.program) > 0 {
 		o.debugf("wrapping %q", o.program[0])
-		return wrap(ctx, o.dir, o.program, in, out)
+		return o.wrap(ctx, in, out)
 	}
 	paths, err := o.sources()
 	if err != nil {
@@ -57,7 +57,7 @@ func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.W
 		return o.scan(ctx, paths, in, consume)
 	}
 	if o.command == "write" {
-		w, err := telemetry.Create(o.dir)
+		_, w, err := o.createRun()
 		if err != nil {
 			return err
 		}

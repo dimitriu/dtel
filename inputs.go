@@ -20,12 +20,12 @@ func (o *options) sources() ([]string, error) {
 		return o.inputs, nil
 	case o.command == "write":
 		return []string{"-"}, nil
-	case o.dir != "":
-		return []string{o.dir}, nil
-	case o.command == "match":
-		return archives(os.Getenv("DTEL_STORE"))
+	case o.explicitStore || o.command == "match":
+		return archives(o.store)
 	case os.Getenv("DTEL_DIR") != "":
 		return []string{os.Getenv("DTEL_DIR")}, nil
+	case o.store != "":
+		return archives(o.store)
 	default:
 		return []string{"-"}, nil
 	}

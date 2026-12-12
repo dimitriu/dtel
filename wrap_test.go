@@ -52,7 +52,7 @@ func TestWrap(t *testing.T) {
 		t.Fatal(runs, err)
 	}
 	path := filepath.Join(dir, runs[0].Name())
-	got := invoke(t, "", "csv", "--dir", path, "--fields", "sig,ts,svc,body,status,duration_ns,val")
+	got := invoke(t, "", "csv", "-f", path, "--fields", "sig,ts,svc,body,status,duration_ns,val")
 	want := "sig,ts,svc,body,status,duration_ns,val\nlog,12,checkout,hello,,,\nspan,15,checkout,,ERROR,5,\nmetric,16,checkout,,,,9007199254740993\n"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
@@ -123,16 +123,18 @@ func produce(t *testing.T) {
 
 func TestIndependentWrappers(t *testing.T) {
 	t.Setenv("DTEL_TEST_EMPTY_RUN", "1")
+	t.Setenv("DTEL_STORE", t.TempDir())
+	t.Setenv("DTEL_DEBUG", "true")
 	dir := t.TempDir()
 	for _, name := range []string{"one", "two"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			path := filepath.Join(dir, name)
-			got := invoke(t, "", "--dir", path, "--", os.Args[0], "-test.run=^TestChildOK$")
+			got := invoke(t, "", "--store", path, "--debug=false", "--", os.Args[0], "-test.run=^TestChildOK$")
 			if !strings.Contains(got, "PASS") {
 				t.Fatal(got)
 			}
-			if rows := invoke(t, "", "slice", "--dir", path); rows != "" {
+			if rows := invoke(t, "", "slice", "--store", path); rows != "" {
 				t.Fatal(rows)
 			}
 		})
@@ -141,7 +143,13 @@ func TestIndependentWrappers(t *testing.T) {
 
 func TestChildOK(t *testing.T) {
 	// This is the workload for TestIndependentWrappers.
-	if os.Getenv("DTEL_TEST_EMPTY_RUN") == "1" && os.Getenv("DTEL_ENDPOINT") == "" {
+	if os.Getenv("DTEL_TEST_EMPTY_RUN") != "1" {
+		return
+	}
+	if os.Getenv("DTEL_DEBUG") != "false" || os.Getenv("DTEL_STORE") != filepath.Dir(os.Getenv("DTEL_DIR")) {
+		t.Fatal("wrapper options missing from child environment")
+	}
+	if os.Getenv("DTEL_ENDPOINT") == "" {
 		t.Fatal("missing endpoint")
 	}
 }

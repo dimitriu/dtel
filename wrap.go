@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,12 +24,12 @@ import (
 
 // The child gets a fresh destination. Signal-specific settings take
 // precedence over the generic ones in SDKs, so remove those overrides.
-func childEnv(endpoint, dir, id string) []string {
+func (o *options) childEnv(endpoint, dir, id string) []string {
 	var env []string
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "DTEL_ID", "DTEL_DIR", "DTEL_ENDPOINT", "DTEL_PARENT_ID":
+		case "DTEL_STORE", "DTEL_DEBUG", "DTEL_HELP", "DTEL_ID", "DTEL_DIR", "DTEL_ENDPOINT", "DTEL_PARENT_ID":
 			continue
 		}
 		if suffix, ok := strings.CutPrefix(key, "OTEL_EXPORTER_OTLP_"); ok {
@@ -45,33 +46,44 @@ func childEnv(endpoint, dir, id string) []string {
 	if parent := os.Getenv("DTEL_ID"); parent != "" {
 		env = append(env, "DTEL_PARENT_ID="+parent)
 	}
-	return append(env, "DTEL_ID="+id, "DTEL_DIR="+dir, "DTEL_ENDPOINT="+endpoint,
+	if o.store != "" {
+		env = append(env, "DTEL_STORE="+filepath.Dir(dir))
+	}
+	return append(env, "DTEL_DEBUG="+strconv.FormatBool(o.debug), "DTEL_ID="+id, "DTEL_DIR="+dir, "DTEL_ENDPOINT="+endpoint,
 		"OTEL_EXPORTER_OTLP_ENDPOINT="+endpoint, "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf")
 }
 
-func wrap(ctx context.Context, dir string, args []string, in io.Reader, out io.Writer) error {
-	var uid [16]byte
-	if _, err := rand.Read(uid[:]); err != nil {
-		return err
+// A store is always a parent directory. Only the wrapper and write allocate IDs.
+func (o *options) createRun() (string, *telemetry.Writer, error) {
+	store := o.store
+	if store == "" {
+		store = os.TempDir()
 	}
-	id := hex.EncodeToString(uid[:])
-	if dir == "" {
-		store := os.Getenv("DTEL_STORE")
-		if store == "" {
-			store = os.TempDir()
-		}
-		dir = filepath.Join(store, id)
-	}
-	dir, err := filepath.Abs(dir)
+	root, err := filepath.Abs(store)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
+	if err = os.MkdirAll(root, 0700); err != nil {
+		return "", nil, err
+	}
+	var uid [16]byte
+	rand.Read(uid[:])
+	dir := filepath.Join(root, hex.EncodeToString(uid[:]))
+	w, err := telemetry.Create(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	fmt.Fprintln(o.stderr, "dtel:", dir)
+	return dir, w, nil
+}
+
+func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
-	w, err := telemetry.Create(dir)
+	dir, w, err := o.createRun()
 	if err != nil {
 		return err
 	}
@@ -81,10 +93,9 @@ func wrap(ctx context.Context, dir string, args []string, in io.Reader, out io.W
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(ln) }()
 
-	fmt.Fprintln(os.Stderr, "dtel:", dir)
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd := exec.CommandContext(ctx, o.program[0], o.program[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, os.Stderr
-	cmd.Env = childEnv(endpoint, dir, id)
+	cmd.Env = o.childEnv(endpoint, dir, filepath.Base(dir))
 	childErr := waitForChild(cmd)
 
 	// Stop admission only after the child has had a chance to flush its SDK.
