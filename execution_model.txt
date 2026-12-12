@@ -1,0 +1,95 @@
+dtel / Disposable telemetry
+Execution model · Revision 2 · 2026-12-12
+
+  dtel ./integration.sh
+
+Current wrapper
+  The prototype binds a loopback listener, prepares the child environment,
+  starts the workload and waits for it. On exit it drains HTTP requests
+  and closes the writer. It implements these steps directly in wrap.go.
+  Published frames are available to concurrent readers. The generalized
+  slots, hook dispatch and following commands below are proposed.
+
+Proposed controller
+  The core carries state, never data. A single decision loop receives
+  slot events and decides what to start, wait for or drain.
+
+Slots
+  A slot supervises one Go function, closure or external process. Its
+  wrapper reports the slot ID and state (started, ready when needed,
+  exited). Exit carries the result, including a failure or signal.
+  Report exit exactly once. A nested controller looks like one slot
+  to its parent. Only the main slot's exit triggers after-exit.
+
+Lifecycle
+  pre-start -> main started -> after-start
+                    |
+                main exited -> [after-exit] -> drain -> return
+
+  1. Start prerequisite slots. Wait for required readiness, such as a
+     bound TCP listener, before launching the main command.
+  2. On confirmed main start, launch optional after-start work. A task
+     such as dtel compact --follow can live alongside the main process.
+  3. On main exit, save its status. Run the optional after-exit hook once,
+     on success or failure, while remaining slots are still available.
+     Wait for hook completion or timeout. Never skip drain on hook error.
+  4. Request orderly shutdown and wait for remaining slots to exit.
+     Drain in dependency order when necessary. Bound the total wait.
+     Preserve a failed main command's status and diagnose other failures.
+
+  If startup fails before the main process starts, drain any slots already
+  started. There was no main exit. Skip after-start and after-exit.
+
+Data ownership
+  Each task owns its side effects. The receiver writes frames and publishes
+  index entries. A compactor can independently read them and write its own
+  aggregates. Neither sends records, paths or cursors through the core.
+  On drain, let the receiver seal its files before the compactor finishes
+  its last read. After-exit sees live evidence. Final reports require drain.
+
+Run context
+  Each wrapped command claims a fresh random ID and private directory.
+  The default location is under DTEL_STORE or the system temp directory.
+  An explicit --dir selects a new path. Each artifact has one writer.
+  Any authorized process can read published evidence at any time. A slot
+  ID is local to the controller. A run ID identifies evidence across
+  processes.
+
+  Children receive DTEL_ID, DTEL_DIR, DTEL_ENDPOINT and the standard OTLP
+  settings. A nested wrapper creates a fresh run and passes DTEL_PARENT_ID.
+  Readers already accept an inherited directory or an explicit --dir.
+
+  Add DTEL_BIN for hooks, DTEL_EXIT_CODE after main exit and persisted
+  parentage for discovery by ID. No global current run is needed.
+  Proposed commands for inspecting an independent execution follow.
+
+  dtel ls --json
+  dtel slice --id "$id" --follow
+  dtel report --id "$id"
+
+Proposed project hooks
+  .dtel/pre-start     Prepare the workload after receiver readiness.
+  .dtel/after-start   Start concurrent work once the main process starts.
+  .dtel/after-exit    Inspect live evidence before remaining slots drain.
+
+  A proposed .dtel/after-start could run an independent compactor.
+
+    #!/bin/sh
+    exec "$DTEL_BIN" compact --follow
+
+  Optional trusted executables in .dtel/ use the same slot machinery as
+  built-in tasks. Go starts executables directly. Scripts choose their
+  interpreter. Readers never dispatch hooks. For example, .dtel/after-exit
+  can inspect published rows before drain without starting another run.
+
+    #!/bin/sh
+    if [ "$DTEL_EXIT_CODE" -ne 0 ]; then
+        "$DTEL_BIN" slice --sig log | jq -r 'select(.sev_num >= 17) | .body'
+    fi
+
+Test the core with fake slots alone. Check an early main exit, a failed
+start, a hook timeout and a child exiting during after-exit. Each live
+slot must be accounted for before return. No telemetry fixture is needed.
+
+Open decisions include hook trust, cancellation deadlines, retention,
+ID lookup for custom directories and detection of abandoned writers.

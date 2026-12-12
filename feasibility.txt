@@ -1,0 +1,169 @@
+dtel / Disposable telemetry
+Feasibility and development order · Revision 2 · 2026-12-12
+
+Assessment
+  The prototype demonstrates the capture and file model within the size
+  budget. The main unproven requirement is fast reporting on constrained
+  CI workers. Measure that path before expanding the command set.
+
+Prototype evidence
+  Go 1.27.5 build, module language version Go 1.26.0, CGO_ENABLED=0,
+  -trimpath -ldflags="-s -w". Three direct modules supply OTLP types
+  (v1.12.0), protobuf (v1.36.12) and Zstd (klauspost/compress v1.20.2).
+
+    darwin/arm64     8,759,106 bytes     native build
+    linux/amd64      9,232,544 bytes     statically linked cross-build
+
+  The verification run passed 31 top-level tests, including a child
+  posting logs, spans and metrics to a real TCP listener. The wrapper
+  preserved stdout and exit status 17. Combined project statement coverage
+  was 85.8%. Race detection, vet, Staticcheck and govulncheck passed. Two
+  short fuzz runs exercised row parsing and protobuf decoding over 305,120
+  executions. These figures describe a single prototype revision.
+
+  A 20,000-row pipeline checked zstd compatibility, matching output from
+  a directory and a pipe, filtering before a 100-row limit and early pipe
+  closure. Tests also cover a swapped index, missing data and torn frames.
+
+  The child test constructs protobuf requests directly. Validate real SDK
+  flush behavior, including short .NET jobs, before claiming interoperability.
+  Native Linux and BSD execution, constrained memory, sustained throughput,
+  disk exhaustion and end-to-end report latency still need measurement.
+
+Earlier experiments
+  The following probes informed the design. They predate the current
+  implementation and used a different compressor version.
+
+What fits in the binary?
+  Local throwaway build experiment, Go 1.27.5, linux/amd64, CGO_ENABLED=0,
+  -trimpath -ldflags="-s -w". OTLP Go v1.12.0, protobuf v1.36.12,
+  klauspost/compress v1.18.7 and grpc-go v1.85.0 where linked.
+
+  HTTP protobuf decoding path             Bytes   External modules/packages
+  Signal data messages                7,950,496           3 / 40
+  Collector request messages         13,246,624          10 / 136
+  Same plus gRPC listener            13,275,296          10 / 136
+
+  All three probes linked net/http, three signal decoders using proto.Unmarshal
+  and a Zstd encoder. The third registered three unimplemented service stubs.
+  Counts use go list -deps excluding the standard library and probe itself.
+  These are stripped executable sizes, not finished collectors. They exclude
+  normalization, storage, commands and realistic error handling.
+
+  The collector packages already pull in grpc and grpc-gateway. Switching
+  off the listener alone saved 28,672 bytes. Changing the imported message
+  types saved another 5,296,128 bytes. Prefer an HTTP-only default with
+  LogsData, TracesData and MetricsData if compatibility tests pass. Each
+  currently has the same repeated resource field 1 as its export request.
+  This is a version-specific observation. Pin versions and compare message
+  descriptors and wire fixtures against the official requests on upgrades.
+  Test success and error responses separately. Never silently lose new
+  request metadata. Fall back to official request types on divergence.
+  Keep any gRPC imports behind a build tag, including service registration.
+  OTLP JSON also needs its own conformance tests for IDs and enum encoding.
+
+Can a one-hour run finish quickly?
+  Ten million rows in one hour average 2,778 rows/s. Bursts, large bodies
+  and repeated resource attributes drive the actual memory and disk budget.
+  Charge for expanded rows as well as request bytes. A small input can
+  duplicate one large resource across thousands of output lines.
+
+  Local synthetic scan, darwin/arm64, Go 1.27.5, 11 logical CPUs visible.
+  Ten million log lines, one service, fixed body, increasing timestamps,
+  random trace/span IDs and a varying client ID. Independent frames at
+  >=64 KiB, SpeedFastest, one decoder worker, warm local file to io.Discard.
+
+  Plain bytes       Compressed bytes       Four elapsed times in seconds
+  2,868,890,121       348,182,038          1.588   1.583   1.602   1.592
+
+  zstdcat | wc independently returned 10,000,000 lines and the same byte
+  count. Even before parsing, a 200 ms full scan would require 14.3 GB/s
+  of decoded output. This experiment measured neither ingestion nor CI
+  hardware. A selective read or precomputed report has a different cost.
+
+  Proposed first benchmark on a 2-vCPU Linux runner with local storage:
+  measure p50/p95 over 30 runs. Aim for <=200 ms p95 from main process
+  exit through final report output for both 10k and 10M rows.
+  Also time producer flush separately and end to end. Record cold and
+  warm startup, CPU, peak RSS, sync time, disk bytes and rejected rows.
+  Test steady input and a 10x burst. Compare full scan and a 10-second
+  slice at 64/256/1024 KiB frames, with ordered and late data. Any silent
+  loss fails the experiment regardless of speed.
+
+Which index earns its cost?
+  The original brief proposed a 48-byte entry. The prototype uses 32 bytes
+  for offset, length, time extrema and CRC32. At close, the manifest binds
+  each signal to its byte length and index digest. Measure the cost of
+  hashing the index on every sealed read. Compare per-frame row counts
+  with a separate incremental summary before changing this format.
+  A selective read verifies only the frames it touches.
+
+  The prototype omits the 64-bit Bloom field. With two uniform independent hashes
+  the approximate false-positive rate is (1 - exp(-2n/64))^2. At 16, 64
+  and 128 distinct keys per frame this is 15%, 75% and 96%. The synthetic
+  frame holds about 229 unique traces. Mixing in services makes it worse.
+  For frequent trace searches, benchmark a separate filter at about 10 bits
+  per distinct full ID and 7 hashes (~1% under ideal conditions). Count
+  frames skipped and bytes saved before adopting it.
+
+Where correctness gets expensive
+  Correlation. Give each test invocation a unique run-local ID. Store a
+  fresh full trace ID with the marker when context is propagated. A hash
+  of the name conflates retries. Keep time overlap and trace membership
+  separate. Parallel tests can share untraced logs and metric series.
+  An exemplar links a sample, not the entire aggregate, to a trace.
+
+  Metrics. Preserve points first. For later rates, identify streams by
+  resource, scope, metric identity, unit, kind, temporality, monotonicity
+  and point attributes. Track start time as reset state. For cumulative
+  sums use a predecessor at the left boundary or the first in-window point
+  as baseline. Never charge unknown pre-window work. Report actual covered
+  time and missing intervals. Split on changed start, flag unexplained
+  monotonic decreases, gaps, overlaps and out-of-order samples. Do not
+  difference gauges. Difference compatible histogram counts and buckets
+  only. Never subtract extrema. Keep explicit and exponential distributions
+  separate until a documented rebucketing policy and error tests exist.
+
+  Exports. A report, a table and an OTLP batch serve different consumers.
+  Pipe rows to jq, rg or awk after projection. Use CSV for selected scalar
+  fields. Define column types, nulls and quoting in each database recipe.
+  Start with PostgreSQL COPY and an external NDJSON-to-Parquet converter.
+  Test embedded newlines, wide IDs and empty fields with the actual readers.
+  If a runner cannot install tools, convert the artifact in a later job.
+  If offline Parquet on that same runner is required, price a separate
+  pure-Go converter before adding its dependency tree to every invocation.
+
+  ClickStack OSS accepts OTLP through its collector. Retain original batches
+  only when requested. This costs disk and may preserve sensitive fields
+  absent from the projection. Make retention explicit before capture and
+  publication explicit after it. Test replay against a real receiver.
+  A scratch deployment using HTTPS also needs a trust bundle.
+
+Development order
+  1. Review the telemetry API. Preserve equivalent results across callbacks,
+     file scans and command pipelines, including cancellation and failures.
+  2. Establish reproducible storage and ingestion benchmarks using real
+     producers. Record limits, hardware, loss, resource use and latency.
+  3. Isolate the lifecycle controller. Test state transitions with fake
+     slots and no receiver, filesystem or telemetry fixtures.
+  4. Add trusted hooks and ordered drain. Exercise timeouts, workload
+     failure and signals while processors are still consuming evidence.
+  5. Add execution discovery and continuous reads. Test parallel jobs,
+     parentage, abandoned writers and exactly one read per published frame.
+  6. Build incremental compaction and reporting. Compare the result with
+     a full scan, then measure the end-of-run latency target.
+  7. Validate SQL, Parquet and opt-in OTLP replay with destination readers.
+  8. Establish reproducible releases and native platform checks. Publish
+     size and runtime results alongside the tested versions.
+
+Require an executable acceptance test, a failure scenario and a measured
+resource cost for each milestone. Revisit gRPC, standalone collection and
+specialized analysis commands only when real workloads justify them.
+
+Reference points
+  OTLP transport, responses and JSON conventions
+  https://opentelemetry.io/docs/specs/otlp/
+  Metric identity, temporality and resets
+  https://opentelemetry.io/docs/specs/otel/metrics/data-model/
+  ClickStack OSS ingestion
+  https://clickhouse.com/docs/clickstack/ingesting-data/overview

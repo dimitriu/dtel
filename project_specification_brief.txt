@@ -1,0 +1,244 @@
+================================================================================
+PROJECT SPECIFICATION & AGENT PLANNING BRIEF
+Working Title: [UNNAMED - Placeholder: "got"]
+Summary: Ephemeral, Unix-Native OpenTelemetry Collector & CLI Analysis Pipeline
+Target Language: Go (100% Pure Go, CGO_ENABLED=0)
+Target Platforms: Linux (glibc/musl), macOS, FreeBSD, OpenBSD, NetBSD
+================================================================================
+
+1. PROBLEM STATEMENT & PHILOSOPHY
+--------------------------------------------------------------------------------
+Existing OpenTelemetry backends (e.g., ClickStack, Jaeger, Prometheus/Loki) are
+designed around long-lived servers, heavy storage engines, and web UIs. They
+introduce unnecessary friction, resource overhead, and test-data pollution for:
+  - Local 1-hour container soak runs on a developer machine.
+  - Ephemeral CI/CD validation (e.g., testing a Helm chart on a self-hosted
+    GitHub Actions runner where failure diagnostics must be surgical and self-
+    contained).
+
+Core Philosophy:
+  - Disposable, file-and-stream-oriented observability adhering strictly to the
+    Unix philosophy.
+  - No embedded OLAP databases (no DuckDB/ClickHouse), no CGO, no web UIs, no
+    TUIs, and no OS package ceremony.
+  - Drop a single static binary (or symlinked folder of small binaries) into an
+    ad-hoc working directory, collect OTLP signals to compressed seekable files,
+    and compose analysis pipelines over stdin/stdout using shell scripts, ssh,
+    kubectl exec, jq, awk, or Go test harnesses.
+
+
+2. NON-NEGOTIABLE ARCHITECTURAL CONSTRAINTS
+--------------------------------------------------------------------------------
+  1. Pure Go Only (CGO_ENABLED=0):
+     Must cross-compile cleanly to static binaries for Linux, macOS, and *BSD
+     variants, and run inside `FROM scratch` containers.
+  2. BusyBox Multicall Packaging:
+     Compile as a single static binary (~8-14 MB) that dispatches subcommands
+     via `filepath.Base(os.Args[0])` OR explicit subcommand args (`<bin> slice`),
+     plus a `--link <dir>` flag that creates individual tool symlinks in `<dir>`.
+  3. Identical Wire & Rest Data Model (Flattened NDJSON):
+     Avoid opaque columnar formats (no Parquet). Store data at rest as signal-
+     separated, concatenated Zstd frames of flattened 1-line-per-event NDJSON
+     (`logs.ndjson.zst`, `spans.ndjson.zst`, `metrics.ndjson.zst`), paired with
+     append-only binary sparse index sidecars (`*.idx`).
+     - Any raw `.ndjson.zst` file MUST remain 100% readable by standard
+       `zstdcat`, `jq`, `rg`, or external `duckdb` CLI without custom tooling,
+       even if the collector process suffers `SIGKILL` (`kill -9`).
+  4. Strict Unix Pipe Hygiene:
+     - Data flows over `stdout`; diagnostics/errors go strictly to `stderr`.
+     - Graceful handling of `SIGPIPE` / `syscall.EPIPE` (exit 0 silently when a
+       downstream consumer like `head` closes the pipe).
+     - Meaningful exit codes for CI gating (`0` = pass, `1` = assertion/test
+       failure, `2` = usage/runtime error).
+
+
+3. SHARED FLATTENED NDJSON ENVELOPE SCHEMA
+--------------------------------------------------------------------------------
+Raw OTLP Protobuf/JSON payloads are deeply nested. Upon ingestion, all signals
+must be normalized into a single flat JSON line schema so every pipeline tool
+and `jq` script operates on predictable fields:
+
+  {
+    "ts": 1765551234000000000,      // int64: Event timestamp (UTC Unix nanos)
+    "start_ts": 1765551233950000000,// int64: Span start or metric window start
+    "sig": "log",                   // string: "log" | "span" | "metric"
+    "svc": "checkout-api",          // string: resource["service.name"]
+    "trace_id": "a94f1c22...",      // string: 32-char lowercase hex (empty if none)
+    "span_id": "7b10e4a1...",       // string: 16-char lowercase hex (empty if none)
+    "parent_id": "00f192bc...",     // string: Parent span_id for spans
+    "sev": "ERROR",                 // string: Normalized severity or span status
+    "sev_num": 17,                  // uint8: OTel severity number (spans: OK=0, ERR=17)
+    "name": "POST /pay",            // string: Metric name, Span name, or Log event name
+    "kind": "counter",              // string: Metric type (gauge/sum/hist) or span kind
+    "temporality": "cumulative",    // string: "delta" | "cumulative" (metrics only)
+    "val": 142.5,                   // float64: Scalar metric value or span duration_ms
+    "hist": {                       // object (optional): Present only for histograms
+      "count": 42,
+      "sum": 1284.2,
+      "min": 2.1,
+      "max": 310.4,
+      "bounds": [5, 10, 25, 50, 100, 250, 500],
+      "buckets": [2, 8, 15, 10, 5, 1, 1, 0]
+    },
+    "body": "upstream timeout...",  // string: Log body or span status message
+    "res": {"k8s.pod.name": "..."}, // map[string]any: Resource attributes
+    "attr": {"http.status": 504}    // map[string]any: Signal/data-point attributes
+  }
+
+
+4. ON-DISK STORAGE & SEEKABLE SPARSE INDEX DESIGN
+--------------------------------------------------------------------------------
+Directory layout for a run (`--dir ./run-data`):
+  ./run-data/
+    logs.ndjson.zst       logs.idx
+    spans.ndjson.zst      spans.idx
+    metrics.ndjson.zst    metrics.idx
+    markers.ndjson        oteld.pid
+
+Concatenated Zstd Framing:
+  - The collector buffers incoming normalized NDJSON lines per signal up to
+    a frame threshold (e.g., 64 KB uncompressed or 1 second elapsed, whichever
+    comes first).
+  - Each flush writes one independent Zstd frame appended to `<sig>.ndjson.zst`
+    and appends one fixed-size binary record to `<sig>.idx`.
+
+Fixed-Size Binary Index Record (`*.idx` - 48 bytes, Little-Endian):
+  - Magic / Version / Flags : uint32  (4 bytes)
+  - MinTimestampNs          : int64   (8 bytes)
+  - MaxTimestampNs          : int64   (8 bytes)
+  - CompressedByteOffset    : int64   (8 bytes)
+  - CompressedFrameLength   : uint32  (4 bytes)
+  - RecordCount             : uint32  (4 bytes)
+  - TracePrefixBloom        : uint64  (8 bytes - 64-bit Bloom filter of 4-byte
+                                       trace_id prefixes & service names)
+  - CRC32Checksum           : uint32  (4 bytes)
+
+Index Resilience:
+  - If `*.idx` is missing or truncated after a crash, reader tools must gracefully
+    fall back to sequential Zstd stream scanning (or rebuild the index on the fly).
+
+
+5. SUITE OF COMPOSABLE CLI TOOLS (SYMLINK TARGETS)
+--------------------------------------------------------------------------------
+Tool 1: `<prefix>d` (Collector Daemon)
+  - Listens for OTLP HTTP/Protobuf & HTTP/JSON (`:4318` default) and OTLP gRPC
+    (`:4317` default), plus optional Unix Domain Socket (`--unix /tmp/...`).
+    (Agent Review Item: Evaluate build tag or flag to make gRPC optional if
+    binary size savings warrant it.)
+  - Optional `--tee` flag to stream live normalized NDJSON to `stdout` while
+    writing compressed frames to `--dir`.
+  - Signal Handling:
+    * `SIGUSR1`: Immediately flush and fsync all active Zstd frames and `.idx`
+      records without exiting (crucial for deterministic test failure dumps).
+    * `SIGINT` / `SIGTERM`: Drain listeners, flush final frames, remove pidfile,
+      exit 0.
+
+Tool 2: `<prefix>-mark` (Test Boundary & Causal Correlation Marker)
+  - Bracket black-box or white-box test execution in shell scripts or CI:
+    * `<prefix>-mark start <test_name> --dir <dir> [--emit-traceparent]`
+    * `<prefix>-mark pass|fail <test_name> --dir <dir>`
+  - Appends nanosecond start/end/status entries to `<dir>/markers.ndjson`.
+  - When `--emit-traceparent` is passed, outputs a valid W3C `traceparent`
+    (`00-<trace_id>-<span_id>-01`) where the first 4 bytes of `<trace_id>`
+    deterministically hash `<test_name>`, enabling exact parallel test isolation.
+
+Tool 3: `<prefix>-slice` (Indexed Time, Trace & Attribute Extractor)
+  - Reads from `--dir <dir>` (using `.idx` via `io.SectionReader` / `pread` to
+    decompress ONLY matching Zstd frames) OR filters uncompressed NDJSON from
+    `stdin`.
+  - Key Filters:
+    * `--sig log,span,metric`
+    * `--from <rfc3339|relative|-15m>` / `--to <...>`
+    * `--test <test_name> [--pad 500ms]` (auto-resolves time window AND trace
+      prefix from `markers.ndjson`)
+    * `--trace <id_or_prefix>` (leverages `TracePrefixBloom` in `.idx`)
+    * `--svc <name>` / `--min-sev WARN`
+    * `--where key=val` (simple attribute matching on `attr.*` and `res.*`)
+  - Outputs matching NDJSON lines to `stdout`.
+
+Tool 4: `<prefix>-err` (Streaming Error & Warning Clusterer)
+  - Reads NDJSON (`log` and `span`) from `stdin`.
+  - Normalizes dynamic tokens in log bodies and span error messages (UUIDs, hex
+    strings, IPv4/IPv6 addresses, numbers, ISO timestamps, file paths) or runs a
+    lightweight streaming Drain tree algorithm to group noisy logs into distinct
+    fault signatures.
+  - Outputs ranked clusters (count, first_seen, last_seen, services affected,
+    template pattern, sample raw message, up to 3 sample `trace_id`s) as either
+    compact human-readable text/TSV or NDJSON (`--json`).
+
+Tool 5: `<prefix>-stat` (Streaming Metrics, Latency Quantiles & CI Gate)
+  - Reads NDJSON (`metric` and `span`) from `stdin`.
+  - Stateful OTel Temporality Handling: Automatically converts `cumulative`
+    counters and histograms into `delta` rates across the input window, handling
+    counter resets cleanly via `(svc, name, attr_hash, start_ts)`.
+  - Streaming Aggregations:
+    * Count, rate/sec, sum, min, max, mean, variance/stddev (Welford's algorithm).
+    * Mergeable latency quantiles (`p50`, `p90`, `p95`, `p99`) via DDSketch or
+      OTel histogram bucket interpolation.
+    * Time-bucketed outlier detection (`--bucket 1m --outlier-mad 3.5`) using
+      Median Absolute Deviation (MAD) to flag anomalous spikes in soak runs.
+  - CI Assertions (`--assert`):
+    * Example: `--assert "http.server.duration:p99 <= 250"`
+    * Example: `--assert "span.error.rate == 0"`
+    * Prints violation summary to `stderr` and exits `1` if any assertion fails.
+
+
+6. TARGET USER WORKFLOWS (ACCEPTANCE SCENARIOS)
+--------------------------------------------------------------------------------
+Scenario A: 1-Hour Local Docker Soak Test
+  1. Start `<prefix>d --dir ./soak &` on host.
+  2. Run Docker container with `OTEL_EXPORTER_OTLP_ENDPOINT` pointing to host.
+  3. After 1 hour, send `SIGTERM` to `<prefix>d`.
+  4. Run `<prefix>-slice --dir ./soak --sig log,span | <prefix>-err --min-sev WARN`
+     to inspect top error/warning root causes in <200ms.
+  5. Run `<prefix>-slice --dir ./soak --sig metric | <prefix>-stat --bucket 1m --outlier-mad 3.5`
+     to view metric averages, p99s, and anomalous 1-minute windows.
+
+Scenario B: Ephemeral Helm Chart / GitHub Actions Self-Hosted Runner
+  1. Deploy single `FROM scratch` collector pod (`emptyDir` at `/data`) alongside
+     the Helm release under test.
+  2. Test runner wraps each test with `<prefix>-mark`.
+  3. If Test #4 fails, harness runs `kubectl exec deploy/collector -- kill -USR1 1`
+     followed by:
+     `kubectl exec deploy/collector -- /bin/<prefix>-slice --dir /data --test test_4 | <prefix>-err`
+  4. Exact errors, spans, and metric anomalies for Test #4 print directly in CI
+     logs; `/data/*.ndjson.zst` optionally uploads as a compact CI failure
+     artifact, and the namespace is destroyed cleanly.
+
+
+7. RECOMMENDED GO DEPENDENCY BUDGET (KEEP MINIMAL)
+--------------------------------------------------------------------------------
+  - Go Standard Library (`net/http`, `encoding/binary`, `os/signal`, `bufio`)
+  - `go.opentelemetry.io/proto/otlp` + `google.golang.org/protobuf`
+  - `google.golang.org/grpc` (evaluate size impact vs HTTP-only build tag)
+  - `github.com/klauspost/compress/zstd` (pure-Go Zstd framing & seeking)
+  - `github.com/DataDog/sketches-go` (pure-Go DDSketch, or self-contained 200-LoC
+    log-bucket quantile sketch to minimize external dependencies)
+
+
+8. INITIAL TASKS & OPEN QUESTIONS FOR THE PLANNING AGENT
+--------------------------------------------------------------------------------
+Before writing application logic, review this specification and produce an
+implementation plan addressing:
+
+  1. Naming & CLI Ergonomics:
+     Propose 3-5 concise, memorable Unix-style project/binary names and finalize
+     consistent CLI flag conventions across all subcommands.
+  2. OTLP Transport Footprint Trade-off:
+     Quantify the binary size and dependency difference between supporting both
+     gRPC (`:4317`) + HTTP (`:4318`) by default versus splitting gRPC behind a
+     Go build tag. Recommend a default.
+  3. Zstd Frame Size & Bloom Filter Tuning:
+     Critique the 48-byte `.idx` record layout. Verify whether 64 KB / 1s frames
+     and a 64-bit Bloom filter provide optimal false-positive rates for trace
+     lookups over a 10M-event (1-hour high-load) dataset, or propose adjustments.
+  4. Cumulative-to-Delta & Histogram Math:
+     Specify exact edge-case handling in `<prefix>-stat` when a time-sliced
+     window starts mid-run (missing the initial `t0` cumulative sample) or when
+     OTel ExponentialHistograms are ingested alongside explicit-bucket histograms.
+  5. Phased Milestone Plan:
+     Break development into 4 testable milestones (M1: Envelope + Storage/Index +
+     HTTP OTLP Ingest; M2: `slice` + `mark` + `SIGUSR1` integration harness;
+     M3: `err` clustering; M4: `stat` metrics/outliers/assertions + cross-OS
+     release Makefile and `FROM scratch` Dockerfile).
+================================================================================

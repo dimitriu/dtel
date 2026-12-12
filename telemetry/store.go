@@ -1,0 +1,180 @@
+package telemetry
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+var signals = []string{"log", "span", "metric"}
+
+const frameSize = 64 << 10
+
+// One fixed-size entry per published frame: offset, length, min and max
+// timestamp, then a checksum of the preceding 28 bytes. Little endian.
+const entrySize = 32
+
+var order = binary.LittleEndian
+
+type seal struct {
+	Size  int64  `json:"bytes"`
+	Index string `json:"index_sha256"`
+}
+
+type file struct {
+	digest      hash.Hash
+	data, index *os.File
+	buf         []byte
+	offset      uint64
+	lo, hi      int64
+}
+
+// Writer owns a new directory. Call its methods from one goroutine.
+type Writer struct {
+	dir        string
+	files      map[string]*file
+	encoder    *zstd.Encoder
+	compressed []byte
+	err        error
+}
+
+// Create exclusively claims dir. Its parent must exist.
+func Create(dir string) (*Writer, error) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		return nil, err
+	}
+	if err = os.Mkdir(dir, 0700); err != nil {
+		enc.Close()
+		return nil, err
+	}
+	return &Writer{dir: dir, files: make(map[string]*file), encoder: enc}, nil
+}
+
+func (w *Writer) open(sig string) (*file, error) {
+	base := filepath.Join(w.dir, sig+"s")
+	flags := os.O_CREATE | os.O_EXCL | os.O_WRONLY
+	data, err := os.OpenFile(base+".ndjson.zst", flags, 0600)
+	if err != nil {
+		return nil, err
+	}
+	idx, err := os.OpenFile(base+".idx", flags, 0600)
+	if err != nil {
+		data.Close()
+		return nil, err
+	}
+	f := &file{digest: sha256.New(), data: data, index: idx}
+	w.files[sig] = f
+	return f, nil
+}
+
+// Append copies a record returned by Parse or Scan.
+func (w *Writer) Append(r Record) error {
+	if w.err != nil {
+		return w.err
+	}
+	f := w.files[r.Signal]
+	if f == nil {
+		if !slices.Contains(signals, r.Signal) {
+			return errors.New("invalid signal")
+		}
+		f, w.err = w.open(r.Signal)
+		if w.err != nil {
+			return w.err
+		}
+	}
+	if len(f.buf) == 0 || r.Time < f.lo {
+		f.lo = r.Time
+	}
+	if len(f.buf) == 0 || r.Time > f.hi {
+		f.hi = r.Time
+	}
+	f.buf = append(f.buf, r.Raw...)
+	f.buf = append(f.buf, '\n')
+	if len(f.buf) >= frameSize {
+		w.err = w.publish(f)
+	}
+	return w.err
+}
+
+func (w *Writer) publish(f *file) error {
+	if len(f.buf) == 0 {
+		return nil
+	}
+	b := w.encoder.EncodeAll(f.buf, w.compressed[:0])
+	w.compressed = b
+	if _, err := f.data.Write(b); err != nil {
+		return err
+	}
+	var e [entrySize]byte
+	order.PutUint64(e[:], f.offset)
+	order.PutUint32(e[8:], uint32(len(b)))
+	order.PutUint64(e[12:], uint64(f.lo))
+	order.PutUint64(e[20:], uint64(f.hi))
+	order.PutUint32(e[28:], crc32.ChecksumIEEE(e[:28]))
+	if _, err := f.index.Write(e[:]); err != nil {
+		return err
+	}
+	f.digest.Write(e[:])
+	f.offset += uint64(len(b))
+	f.buf = f.buf[:0]
+	return nil
+}
+
+// Flush publishes all buffered rows. It does not fsync.
+func (w *Writer) Flush() error {
+	for _, f := range w.files {
+		if w.err != nil {
+			break
+		}
+		w.err = w.publish(f)
+	}
+	return w.err
+}
+
+// Close seals the directory only after all files have closed successfully.
+func (w *Writer) Close() error {
+	if err := w.finish(); err != nil {
+		return err
+	}
+	manifest := map[string]seal{}
+	for sig, f := range w.files {
+		manifest[sig] = seal{int64(f.offset), fmt.Sprintf("%x", f.digest.Sum(nil))}
+	}
+	b, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(w.dir, "manifest.json")
+	if err := os.WriteFile(path+".tmp", b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+// Abort closes the files but leaves the directory unsealed. Valid rows
+// remain available for diagnosis after an input error.
+func (w *Writer) Abort() error { return w.finish() }
+
+func (w *Writer) finish() error {
+	if w.encoder == nil {
+		return os.ErrClosed
+	}
+	err := w.Flush()
+	for _, f := range w.files {
+		err = errors.Join(err, f.data.Close(), f.index.Close())
+	}
+	err = errors.Join(err, w.encoder.Close())
+	w.encoder = nil
+	w.err = os.ErrClosed
+	return err
+}

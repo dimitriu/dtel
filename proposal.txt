@@ -1,0 +1,97 @@
+dtel / Disposable telemetry
+Project proposal · Revision 2 · 2026-12-12
+
+The collector lives for one run. The evidence lives as long as you need it.
+
+  dtel ./integration.sh
+
+dtel is a Unix process wrapper and telemetry file toolkit written in pure
+Go. It gives a command a temporary OpenTelemetry destination, records the
+observations it receives and leaves portable files for investigation.
+
+A CI job may have seconds to finish. The developer investigating a failure
+tomorrow may need to ask a question nobody anticipated when the job ran.
+We want both a quick final report and enough evidence to answer that new
+question offline.
+
+Who uses it
+
+  A developer prefixes an existing command with dtel. A CI maintainer can
+  keep the same test harness and choose where the job leaves its evidence.
+
+    dtel dotnet run
+    dtel go test ./...
+    dtel --dir run ./integration.sh
+
+  These commands capture what compatible, instrumented producers export.
+  A command can finish successfully without sending a single record.
+
+  A project can share reporting policy through scripts. An investigator
+  can copy a completed run to a different machine and use ordinary tools.
+
+    dtel slice --dir run --sig log | jq -r '.body'
+    dtel slice --dir run --sig span | rg timeout
+    dtel csv --dir run --fields ts,svc,name
+    zstdcat run/logs.ndjson.zst | jq -r '.svc' | sort | uniq -c
+
+What we are building
+
+  Execute   Bind a loopback socket before starting the workload. Give each
+            invocation its own identity, port and writable directory.
+            Preserve the child's streams and nonzero exit status.
+
+  Record    Store one log, completed span or metric point per JSON line.
+            Publish whole frames so readers can work alongside the writer.
+            Keep points and distributions available for later analysis.
+
+  Read      Use the same filtering code for files, pipes and Go callers.
+            Select by signal, service, trace and time. Stop early when
+            enough rows match. A reader needs no running collector.
+
+  Compose   Let each consumer decide what to do with a record. A Go
+            function can receive it directly. A command can put it on
+            stdout. The caller chooses grouping, thresholds, presentation
+            and destinations.
+
+Where the design goes next
+
+  The core carries state, never data. A small decision loop will supervise
+  slots that run Go functions or external processes. On main exit it saves
+  the result, runs an optional after-exit hook, then drains remaining slots.
+  The receiver writes evidence directly. A processor reads published frames
+  independently and owns the files it derives. One writer per artifact
+  allows many readers without a central registry.
+
+  Optional executables in .dtel/ will let a project customize pre-start,
+  after-start and after-exit behavior. A project might start an incremental
+  compactor at after-start. Once the receiver has sealed the last frame,
+  the compactor can finish its summary without a full rescan. A developer
+  should be able to rebuild that summary from retained rows.
+
+  NDJSON and CSV already give scripts access to the data. Validate Parquet
+  conversion and SQL bulk import with external readers. For faithful
+  ClickStack replay, retain original OTLP batches only on explicit request.
+  The normalized rows omit some protocol details.
+
+Scope
+
+  Ship one CGO-free executable for local development and restricted CI.
+  Keep the runtime independent of external services, a shell and a writable
+  home directory. A project that chooses a hook supplies its interpreter.
+
+  Infrastructure provisioning, orchestration, language instrumentation,
+  permanent backends, dashboards, embedded databases, workflow scheduling,
+  custom query languages and CI-specific plugins are outside this scope.
+
+  The prototype proves capture, storage, filtering and CSV projection.
+  The next performance question is how much time a real CI job spends
+  between producer shutdown and a trustworthy final report.
+
+Reading guide
+
+  principles.txt       Criteria for accepting changes.
+  specification.txt    Working commands, file contracts and proposed additions.
+  execution_model.txt  Slot lifetimes, project hooks and ordered shutdown.
+  feasibility.txt      Measurements, remaining risks and development order.
+
+The original planning brief and journal preserve the earlier discussion.

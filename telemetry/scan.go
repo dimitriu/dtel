@@ -1,0 +1,160 @@
+// Package telemetry reads and writes dtel v1 NDJSON without changing the
+// representation of fields a query doesn't need to understand.
+package telemetry
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strconv"
+	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+const maxRow = 8 << 20
+
+// Record borrows the input line until the callback returns.
+// Treat Raw as read-only. Clone it before retaining it.
+type Record struct {
+	Raw                      []byte
+	Signal, Service, TraceID string
+	Time                     int64 // Unix nanoseconds
+}
+
+// Parse reads the envelope, leaving signal-specific data in Raw.
+func Parse(line []byte) (Record, error) {
+	var h struct {
+		V            int
+		Sig, Svc, Ts string
+		Trace        string `json:"trace_id"`
+		Res, Attr    *struct{}
+	}
+	if len(line) > maxRow || bytes.ContainsAny(line, "\r\n") || !utf8.Valid(line) {
+		return Record{}, errors.New("expected a single UTF-8 line of at most 8 MiB")
+	}
+	if err := json.Unmarshal(line, &h); err != nil {
+		return Record{}, err
+	}
+	if h.V != 1 || !slices.Contains(signals, h.Sig) || h.Res == nil || h.Attr == nil {
+		return Record{}, errors.New("expected v=1, sig=log|span|metric and res and attr objects")
+	}
+	ts, err := strconv.ParseInt(h.Ts, 10, 64)
+	if err != nil {
+		return Record{}, fmt.Errorf("ts: %w", err)
+	}
+	return Record{Raw: line, Signal: h.Sig, Service: h.Svc, TraceID: h.Trace, Time: ts}, nil
+}
+
+// Query combines all supplied filters. Bounds are Unix nanoseconds.
+// An empty query selects every record.
+type Query struct {
+	Signals          []string
+	Service, TraceID string
+	From, To         *int64
+	Limit            int
+	// Match optionally tests the original JSON bytes, without the line ending.
+	// It runs after the structured filters and before counting a match.
+	Match func([]byte) bool
+}
+
+// Validate checks a query before any input is read.
+func (q Query) Validate() error {
+	for _, s := range q.Signals {
+		if !slices.Contains(signals, s) {
+			return fmt.Errorf("unknown signal %q", s)
+		}
+	}
+	if q.TraceID != "" {
+		if _, err := hex.DecodeString(q.TraceID); err != nil || len(q.TraceID) != 32 {
+			return errors.New("expected a full trace ID")
+		}
+	}
+	if q.Limit < 0 {
+		return errors.New("negative limit")
+	}
+	if q.From != nil && q.To != nil && *q.From > *q.To {
+		return errors.New("from exceeds to")
+	}
+	return nil
+}
+
+func (q Query) includes(sig string) bool {
+	return len(q.Signals) == 0 || slices.Contains(q.Signals, sig)
+}
+
+func (q Query) overlaps(lo, hi int64) bool {
+	return (q.From == nil || hi >= *q.From) && (q.To == nil || lo < *q.To)
+}
+
+func (q Query) matches(r Record) bool {
+	return q.includes(r.Signal) && q.overlaps(r.Time, r.Time) &&
+		(q.Service == "" || q.Service == r.Service) &&
+		(q.TraceID == "" || q.TraceID == r.TraceID) &&
+		(q.Match == nil || q.Match(r.Raw))
+}
+
+// Scan reads plain NDJSON or a stream of concatenated Zstd frames.
+// A callback error stops the scan immediately.
+func Scan(ctx context.Context, src io.Reader, q Query, yield func(Record) error) error {
+	if err := q.Validate(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b := bufio.NewReader(src)
+	prefix, _ := b.Peek(4)
+	var in io.Reader = b
+	if bytes.Equal(prefix, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		d, err := decoder(b)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		in = d
+	}
+	return q.lines(ctx, in, yield)
+}
+
+func decoder(src io.Reader) (*zstd.Decoder, error) {
+	return zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(32<<20))
+}
+
+// lines consumes the query's remaining limit across file and frame boundaries.
+func (q *Query) lines(ctx context.Context, src io.Reader, yield func(Record) error) error {
+	s := bufio.NewScanner(src)
+	var buf [4096]byte
+	s.Buffer(buf[:], maxRow+2)
+	for n := 1; ; n++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !s.Scan() {
+			return s.Err()
+		}
+		r, err := Parse(s.Bytes())
+		if err != nil {
+			return fmt.Errorf("line %d: %w", n, err)
+		}
+		if !q.matches(r) {
+			continue
+		}
+		if err := yield(r); err != nil {
+			return err
+		}
+		if q.Limit > 0 {
+			q.Limit--
+			if q.Limit == 0 {
+				q.Limit = -1 // exhausted, distinct from an unlimited query
+				return nil
+			}
+		}
+	}
+}

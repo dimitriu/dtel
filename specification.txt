@@ -1,0 +1,176 @@
+dtel / Disposable telemetry
+Specification · Revision 2 · 2026-12-12
+
+The prototype wraps a command, receives OTLP and leaves portable evidence.
+Sections 1–5 describe current behavior. Sections 6–7 propose the next
+contracts. See execution_model.txt for the lifecycle design.
+
+1. Commands available today
+
+  dtel [--dir NEW] [--] PROGRAM [ARG ...]
+  dtel write --dir NEW [filters] [FILE | -]
+  dtel slice [--dir RUN] [filters] [FILE | -]
+  dtel csv --fields FIELD,... [--dir RUN] [filters] [FILE | -]
+
+  write imports rows into a new directory. Its --dir names the destination.
+  slice emits matching NDJSON. csv emits a header and selected top-level
+  fields. Strings are unquoted before CSV escaping. Objects and arrays
+  remain JSON. Missing fields and nulls both produce empty cells.
+
+  Pass one input to a reader. Choose --dir RUN, a plain or Zstd-compressed
+  NDJSON file, or - for stdin. Without an explicit input the reader uses
+  DTEL_DIR if set, then stdin. Place flags before the input path.
+
+  --sig log,span,metric    Any listed signal
+  --svc NAME               Exact service name
+  --trace FULL_ID          Full 32-digit hexadecimal trace ID
+  --from RFC3339Nano       Inclusive lower bound
+  --to RFC3339Nano         Exclusive upper bound
+  --limit N                Stop after N matches across all signals, 0 for all
+
+  Filters intersect. Time comparisons use integer nanoseconds. Input
+  streams keep their order. A directory yields logs, spans, then metrics
+  in arrival order within each signal. There is no global time sort.
+
+    dtel write --dir run rows.ndjson
+    dtel slice --dir run --sig span --limit 100 | dtel csv --fields ts,svc,name -
+    dtel slice --dir run --sig log | jq -r 'select(.sev_num >= 17) | .body'
+
+2. Execution and ingestion
+
+  Bind 127.0.0.1 on an available TCP port before launching the command.
+  Generate a random 128-bit execution ID in lowercase hex. Create a private
+  directory named by that ID under DTEL_STORE or the system temp directory.
+  --dir NEW overrides the path. Its parent must exist. Never reuse a
+  directory. Print the path on stderr.
+
+  Set DTEL_ID, DTEL_DIR, DTEL_ENDPOINT, OTEL_EXPORTER_OTLP_ENDPOINT and
+  OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf in the child's environment.
+  Clear inherited OTLP destination overrides and exporter credentials.
+  A nested wrapper sets DTEL_PARENT_ID from the enclosing DTEL_ID.
+  A run ID and a trace ID have different meanings.
+
+  Accept application/x-protobuf POSTs at /v1/logs, /v1/traces and
+  /v1/metrics. Support identity and gzip. Limit concurrent decoding to
+  four requests. Cap both wire and decompressed bodies at 4 MiB each,
+  and normalized batches at 16 MiB and 50,000 rows. Reject overload
+  with HTTP 503. Validate a batch before appending any of its rows.
+
+  A successful POST means the writer flushed its frames and indexes.
+  Flush makes data visible without promising fsync durability. Producers
+  must flush SDK buffers before exiting. Retries may duplicate records.
+
+3. Evidence and publication
+
+  One writer owns each artifact. The receiver creates these file pairs
+  on demand. A clean close publishes manifest.json by atomic rename.
+
+    logs.ndjson.zst       logs.idx
+    spans.ndjson.zst      spans.idx
+    metrics.ndjson.zst    metrics.idx
+    manifest.json
+
+  Each checksummed Zstd frame holds whole UTF-8 lines. Publish after
+  reaching 64 KiB of uncompressed data, on explicit flush or at close.
+  The HTTP receiver flushes after every accepted batch. A row can exceed
+  the frame target. The reader accepts lines up to 8 MiB.
+
+  Append the frame first, then its 32-byte little-endian index entry.
+  Fields are offset (8), compressed length (4), minimum and maximum
+  timestamp (8 each), and CRC32 of the preceding 28 bytes (4).
+
+  The manifest records compressed byte lengths and SHA-256 fingerprints
+  of the indexes. Readers of sealed directories check the selected files
+  and fall back to sequential decoding for missing or mismatched indexes.
+  A selective read checks only the frames it decodes. A length mismatch
+  is an error even when some rows can be recovered.
+
+  Unsealed directories yield published frames through complete index
+  entries and return ErrIncomplete. A missing manifest alone cannot
+  distinguish a live writer from an interrupted one. Readers never
+  change evidence. Clean signal files are readable with zstdcat.
+
+4. Row contract v1 and Go API
+
+  One line represents a log, completed span or metric point. Required
+  fields are v (1), sig (log|span|metric), ts (Unix nanoseconds as a
+  decimal string), res and attr (objects). Use log event time, span end
+  or point end. Fall back to log observation time and then receipt time.
+  ts_source identifies a fallback.
+
+  Common fields include svc from res["service.name"], scope, name,
+  trace_id and span_id. Log fields include body, sev and sev_num.
+  Spans carry parent_id, kind, start_ts, duration_ns, status and
+  status_message where applicable. Metric points retain kind, unit,
+  start_ts, temporality and monotonicity where applicable. Integer metric
+  values use decimal strings. Explicit histograms, exponential histograms
+  and summaries remain distinct structured values.
+
+  The telemetry package exposes Create, Append, Flush, Close and Abort
+  for writing. Scan reads an io.Reader. ScanDir reads a directory. Both
+  apply the same Query and call a consumer synchronously for each match.
+
+    err := telemetry.Scan(ctx, input, query, writer.Append)
+    err := telemetry.ScanDir(ctx, dir, query, summarize)
+
+  A callback error stops the scan. Record.Raw is borrowed until callback
+  return. Copy the bytes before retaining them or handing them to another
+  goroutine. Expose useful transformations through the CLI using the same
+  implementation. No telemetry flows through the lifecycle controller.
+
+5. Completion and failures
+
+  Preserve the child's standard streams. Forward interrupt and termination
+  to the direct child. Allow up to five seconds for graceful child exit,
+  then kill if necessary. After exit, stop admission and allow five seconds
+  for HTTP shutdown. A failed drain or known rejection leaves an unsealed
+  directory. The caller manages retention and artifact publication.
+
+  Preserve a nonzero workload status. Report capture failures separately
+  on stderr. A successful child with a capture failure yields exit 2.
+  Readers return 0 on success, including no matches or a closed downstream
+  pipe, and 2 for usage, I/O or incomplete evidence. Check pipeline status
+  before using any partial output to pass a CI gate.
+
+6. Proposed additions
+
+  dtel ls --json                  Discover runs and parentage
+  dtel slice --id ID --follow     Follow newly published frames
+  dtel compact --follow           Maintain independent derived artifacts
+  dtel report [--id ID]           Read a bounded summary
+  dtel mark NAME                  Record a named execution boundary
+  dtel export otlp --endpoint URL Replay explicitly retained batches
+
+  Add optional project hooks and ordered slot drain. After-exit can
+  inspect live evidence. Publish the final report only after the receiver
+  and processors finish. Keep report.json distinct from manifest.json.
+  An illustrative final report, formatted here for readability, follows.
+
+    {"v":1,"id":"a473f2eb28904768bfb676b49d194820","state":"complete",
+     "start_ts":"1765551234000000000","end_ts":"1765551235000000000",
+     "rows":{"log":12,"span":7,"metric":2},"span_errors":0,
+     "rejected_requests":0,"write_failures":0}
+
+  Distinguish running, complete, degraded and incomplete capture. Unknown
+  counts are null. Zero counts are valid. Count only spans with status
+  ERROR as span errors. The caller decides what fails the build.
+
+  Offer --keep-otlp for explicit retention before faithful replay to a
+  receiver such as ClickStack's collector. Normalization can omit span
+  links and other details. Keep credentials out of arguments and artifacts.
+  Validate external recipes for Parquet conversion and SQL bulk import.
+
+7. Release criteria
+
+  Target one CGO-free Go executable, at most 14 MiB stripped on linux/amd64.
+  Target Linux and macOS on amd64 and arm64 plus FreeBSD, OpenBSD and NetBSD
+  on amd64. Require native smoke tests before claiming platform support.
+  Keep runtime requirements to a writable directory and loopback access.
+
+  Test real SDKs, empty and failed workloads, overload, abrupt termination,
+  disk exhaustion, damaged indexes, cross-run reads and nested hooks.
+  Compare indexed output with a full scan and check every export using its
+  destination reader. Publish measurements described in feasibility.txt.
+
+  Reconsider gRPC, OTLP JSON, symlink dispatch, clustering, quantiles and
+  native assertions only when a measured workflow justifies them.
