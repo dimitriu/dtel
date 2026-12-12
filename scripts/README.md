@@ -4,7 +4,7 @@ Select one capture and choose the columns before exporting. Use text for
 timestamps and identifiers to keep every digit.
 
     run=$(jq -er '.directory' job.json)
-    dtel -f "$run" csv --signal log --fields ts,service,id,body > records.csv
+    dtel -f "$run" csv --signal log --fields ts,service,trace_id,body > records.csv
 
 SQLite can create a table from the header in a new database.
 
@@ -19,7 +19,7 @@ To write Parquet, use DuckDB.
 To query a temporary table in an existing PostgreSQL session, run
 these commands in psql from the directory containing records.csv.
 
-    CREATE TEMP TABLE logs(ts text, service text, id text, body text);
+    CREATE TEMP TABLE logs(ts text, service text, trace_id text, body text);
     \copy logs FROM 'records.csv' WITH (FORMAT csv, HEADER true)
     SELECT * FROM logs;
 
@@ -37,7 +37,7 @@ a supported host and a C compiler.
 The coverage script runs the CLI suite through main and lists any
 production function that the suite never reached.
 
-The optional integration tests need the .NET 11 SDK with NuGet access
+The integration tests are opt-in locally. They need the .NET 11 SDK with NuGet access
 or cached packages, or the database tools on PATH. The export test uses
 duckdb, sqlite3, initdb, pg_ctl and psql. Run it as a non-root user.
 It starts a temporary PostgreSQL instance on a private Unix socket.

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/telemetry"
 )
 
 // The summary has bounded state independent of service names and cardinality.

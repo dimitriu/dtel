@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/telemetry"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -71,12 +71,12 @@ func normalizeIDs(value any, depth int) error {
 	case map[string]any:
 		for k, x := range v {
 			switch k {
-			case "traceId", "spanId", "parentSpanId":
+			case "traceId", "spanId", "parentSpanId", "trace_id", "span_id", "parent_span_id":
 				if x == nil || x == "" {
 					continue
 				}
 				size := 8
-				if k == "traceId" {
+				if k == "traceId" || k == "trace_id" {
 					size = 16
 				}
 				s, _ := x.(string)

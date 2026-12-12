@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"dtel/internal/otlp"
+	"github.com/dimitriu/dtel/internal/otlp"
 )
 
 func submit(ctx context.Context, dir, endpoint string) error {

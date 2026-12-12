@@ -16,12 +16,14 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+const headerSize = 5
+
 // One route byte and a little-endian length precede each uncompressed
 // protobuf request. Never retain HTTP headers or an upload destination.
 var routes = []string{"/v1/logs", "/v1/traces", "/v1/metrics"}
 
 func preserve(w io.Writer, path string, body []byte) error {
-	var header [5]byte
+	var header [headerSize]byte
 	for i, route := range routes {
 		if route == path {
 			header[0] = byte(i + 1)
@@ -60,7 +62,7 @@ func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	reader := bufio.NewReader(r)
 	for i := 1; ; i++ {
-		var header [5]byte
+		var header [headerSize]byte
 		_, err := io.ReadFull(reader, header[:])
 		if err == io.EOF {
 			return nil
@@ -78,12 +80,15 @@ func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
 		}
 		req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(endpoint, "/")+routes[route-1], bytes.NewReader(body))
 		if err != nil {
-			return err
+			return errors.New("invalid collector URL")
 		}
 		req.Header = h.Clone()
 		res, err := client.Do(req)
 		if err != nil {
-			return fmt.Errorf("batch %d: %w", i, err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("batch %d: collector timed out", i)
+			}
+			return fmt.Errorf("batch %d: collector request failed", i)
 		}
 		data, err := io.ReadAll(io.LimitReader(res.Body, requestLimit+1))
 		res.Body.Close()

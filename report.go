@@ -9,8 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"dtel/internal/otlp"
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/telemetry"
 )
 
 type report struct {
@@ -25,11 +24,29 @@ type report struct {
 	Duration   int64     `json:"duration_ms"`
 	Exit       *int      `json:"exit_code"`
 	Capture    string    `json:"capture"`
-	otlp.Stats
+	Logs       int       `json:"logs"`
+	Spans      int       `json:"spans"`
+	Metrics    int       `json:"metrics"`
+	Rejected   int       `json:"rejected_requests"`
 }
 
 func newReport(dir string) report {
 	return report{Version: 1, ID: filepath.Base(dir), Parent: os.Getenv("DTEL_ID"), Directory: dir, Started: time.Now().UTC()}
+}
+
+// Check predictable destination errors before running a workload. The
+// final link still enforces exclusive publication if another job races us.
+func checkReportPath(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("report file %s already exists", path)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".dtel-check-*")
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Close(), os.Remove(f.Name()))
 }
 
 // Publish only a complete JSON document. Never clobber another job's file.
@@ -46,14 +63,15 @@ func publish(path string, value any) error {
 	return os.Link(f.Name(), path)
 }
 
-func sealRun(dir string, w *telemetry.Writer, captureErr error) error {
+func (r *report) seal(w *telemetry.Writer, captureErr error) error {
 	if captureErr == nil {
 		captureErr = w.Close()
 	} else {
 		captureErr = errors.Join(captureErr, w.Abort())
 	}
+	r.Logs, r.Spans, r.Metrics = w.Published("log"), w.Published("span"), w.Published("metric")
 	if captureErr != nil {
-		captureErr = errors.Join(captureErr, publish(filepath.Join(dir, "incomplete"), true))
+		captureErr = errors.Join(captureErr, publish(filepath.Join(r.Directory, "incomplete"), true))
 	}
 	return captureErr
 }
@@ -76,6 +94,9 @@ func reports(paths []string, out io.Writer) error {
 	var incomplete error
 	for _, dir := range paths {
 		b, err := os.ReadFile(filepath.Join(dir, "report.json"))
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s: final report is unavailable; use compact for published records", dir)
+		}
 		if err != nil {
 			return err
 		}

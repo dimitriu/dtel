@@ -9,15 +9,21 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/telemetry"
 )
 
 var version = "dev"
 
 func main() {
+	// Keep diagnostic writes to a closed pipe from terminating the wrapper.
+	// Notify leaves the default SIGPIPE disposition intact for exec.
+	pipes := make(chan os.Signal, 1)
+	signal.Notify(pipes, syscall.SIGPIPE)
+	defer signal.Stop(pipes)
 	o := options{stderr: os.Stderr}
 	err := o.run(context.Background(), os.Args[1:], os.Stdin, os.Stdout)
 	if err == nil {
@@ -40,6 +46,9 @@ func exitCode(err error) int {
 		}
 		return exit.ExitCode()
 	}
+	if sig, ok := errors.AsType[interrupted](err); ok {
+		return 128 + int(sig)
+	}
 	return 2
 }
 
@@ -48,15 +57,23 @@ func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.W
 		return err
 	}
 	if o.showVersion {
-		_, err := fmt.Fprintln(out, "dtel", version)
+		v := version
+		if info, ok := debug.ReadBuildInfo(); ok && v == "dev" && strings.HasPrefix(info.Main.Version, "v") {
+			v = info.Main.Version
+		}
+		_, err := fmt.Fprintln(out, "dtel", v)
 		return err
 	}
 	if o.help {
 		_, err := io.WriteString(out, usage)
 		return err
 	}
+	if o.reportFile != "" {
+		if err := checkReportPath(o.reportFile); err != nil {
+			return err
+		}
+	}
 	if len(o.program) > 0 {
-		o.debugf("wrapping %q", o.program[0])
 		return o.wrap(ctx, in, out)
 	}
 	if o.command == "mark" {
@@ -66,9 +83,7 @@ func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.W
 	if err != nil {
 		return err
 	}
-	if out == os.Stdout {
-		signal.Ignore(syscall.SIGPIPE)
-	}
+
 	if o.follow && (len(paths) != 1 || paths[0] == "-") {
 		return errors.New("--follow requires one run directory")
 	}
@@ -90,19 +105,18 @@ func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.W
 		return o.scan(ctx, paths, in, consume)
 	}
 	if o.command == "write" {
+		if paths[0] != "-" {
+			if _, err := os.Stat(paths[0]); err != nil {
+				return err
+			}
+		}
 		dir, w, err := o.createRun()
 		if err != nil {
 			return err
 		}
 		r := newReport(dir)
-		err = scan(func(record telemetry.Record) error {
-			if err := w.Append(record); err != nil {
-				return err
-			}
-			r.Count(record)
-			return nil
-		})
-		return r.finish(sealRun(dir, w, err), o.reportFile)
+		err = r.seal(w, scan(w.Append))
+		return r.finish(err, o.reportFile)
 	}
 	if o.command == "csv" {
 		sink := telemetry.NewCSV(out, strings.Split(o.fields, ","))

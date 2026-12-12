@@ -9,10 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/telemetry"
 )
 
 const usage = `dtel — Disposable telemetry
@@ -44,7 +45,7 @@ Commands
 Options
   --preserve-otlp       Retain original protobuf bodies for later submission.
   --hooks DIR           Run trusted pre-start, after-start and after-exit files.
-  --hook-timeout TIME   Per hook wait or drain timeout (default 5s).
+  --hook-timeout TIME   Wait for each hook (default 5s).
   --report-file PATH    Copy the final report to a new file (capture/write).
   --store ROOT          Directory for new runs and searches (default /tmp).
   --debug               Print diagnostics to stderr. Use --debug=false to
@@ -52,7 +53,7 @@ Options
   --version             Print the build version.
   -h, --help            Print this help and exit.
 
-Inputs and filters for search, slice, csv and write
+Inputs and filters for search, slice, compact, csv and write
   --run-id ID           Select a run by its full ID within the store.
   -f, --input PATH      Run directory, NDJSON file, Zstd file or - for stdin.
                         Repeat to read multiple inputs in order.
@@ -69,7 +70,8 @@ Command options
   --traceparent         Print the marker context for a downstream request.
   --endpoint URL        Collector base URL for submit.
   --follow              After slice or compact, read new frames until seal.
-  --idle-timeout TIME   Fail after no frames for TIME (default 5m).
+  --idle-timeout TIME   Stop after TIME without frames (5m, 0 inside a run).
+                        Set 0 to wait until the run closes.
   --fields LIST         Required for csv. List top-level fields in order,
                         separated by commas. Missing or null values are blank.
   --format FORMAT       For write, choose ndjson (default) or otlp-json.
@@ -77,14 +79,15 @@ Command options
 
 Arguments and defaults
   Place options before the pattern or file. Common options can go on
-  either side of slice, csv or write. Put --fields after csv and --format
+  either side of slice, compact, csv or write. Put --fields after csv and --format
   after write. For non-boolean values, use --name VALUE or --name=VALUE.
   TIME is an RFC3339 timestamp or a duration ago, such as 10m or 1h30m.
   All filters apply together. Searches default to all runs in the store.
   Only write can combine --store with an input path.
-  Without inputs, slice and csv use the current run (DTEL_DIR), a configured
-  store or stdin, in that order. Explicit --store wins. Write reads stdin.
-  Long options map to uppercase variables, e.g. DTEL_SIGNAL and DTEL_SERVICE.
+  Without inputs, slice, compact and csv use the current run (DTEL_DIR),
+  a configured store or stdin, in that order. Explicit --store wins. Write reads stdin.
+  Configuration flags map to uppercase variables such as DTEL_SIGNAL.
+  --endpoint uses DTEL_SUBMIT_ENDPOINT. Help and version are CLI-only.
   Arguments override defaults. Inputs replace the colon-separated DTEL_INPUT
   list. A pattern overrides DTEL_REGEXP.
 
@@ -173,12 +176,21 @@ func (o *options) parse(args []string) error {
 		return nil
 	}
 	fs.Func("regexp", "pattern", setPattern)
-	if err := fs.Parse(args); err != nil || o.help || o.showVersion {
+	// Only a standalone separator after the global flags starts a program.
+	// Use --name=-- for a literal flag value equal to the separator.
+	flags := args
+	if i := slices.Index(args, "--"); i >= 0 {
+		flags = args[:i]
+	}
+	if err := fs.Parse(flags); err != nil || o.help || o.showVersion {
 		return err
 	}
-	rest := fs.Args()
-	n := len(args) - len(rest)
-	forced := n > 0 && args[n-1] == "--"
+	n := len(flags) - fs.NArg()
+	forced := n == len(flags) && n < len(args)
+	if forced {
+		n++
+	}
+	rest := args[n:]
 	switch {
 	case forced && len(rest) == 0:
 		return errors.New("expected a program after --")
@@ -194,7 +206,11 @@ func (o *options) parse(args []string) error {
 		}
 		if o.command == "slice" || o.command == "compact" {
 			fs.BoolVar(&o.follow, "follow", false, "follow a live run")
-			fs.DurationVar(&o.idle, "idle-timeout", 5*time.Minute, "maximum idle time")
+			idle := 5 * time.Minute
+			if os.Getenv("DTEL_DIR") != "" {
+				idle = 0
+			}
+			fs.DurationVar(&o.idle, "idle-timeout", idle, "maximum idle time")
 		}
 		if o.command == "write" {
 			fs.StringVar(&o.format, "format", "ndjson", "input format")
@@ -355,13 +371,11 @@ func (o *options) accepts(name string) bool {
 func (o *options) environment(fs *flag.FlagSet) error {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	if explicit["h"] {
-		explicit["help"] = true
-	}
+
 	var err error
 	fs.VisitAll(func(f *flag.Flag) {
 		name := f.Name
-		if err != nil || explicit[name] || name == "h" || name == "f" {
+		if err != nil || explicit[name] || name == "h" || name == "help" || name == "version" || name == "f" {
 			return
 		}
 		if !o.accepts(name) {
@@ -371,6 +385,9 @@ func (o *options) environment(fs *flag.FlagSet) error {
 			return
 		}
 		key := "DTEL_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+		if name == "endpoint" {
+			key = "DTEL_SUBMIT_ENDPOINT"
+		}
 		v := os.Getenv(key)
 		if v == "" {
 			return

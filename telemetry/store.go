@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -31,11 +33,12 @@ type seal struct {
 }
 
 type file struct {
-	digest      hash.Hash
-	data, index *os.File
-	buf         []byte
-	offset      uint64
-	lo, hi      int64
+	digest             hash.Hash
+	data, index        *os.File
+	buf                []byte
+	offset             uint64
+	lo, hi             int64
+	pending, published int
 }
 
 // Writer owns a new directory. Call its methods from one goroutine.
@@ -77,10 +80,21 @@ func (w *Writer) open(signal string) (*file, error) {
 	return f, nil
 }
 
+// Published counts only rows whose data and index have both been written.
+func (w *Writer) Published(signal string) int {
+	if f := w.files[signal]; f != nil {
+		return f.published
+	}
+	return 0
+}
+
 // Append copies a record returned by Parse or Scan.
 func (w *Writer) Append(r Record) error {
 	if w.err != nil {
 		return w.err
+	}
+	if len(r.Raw) > maxRow || bytes.ContainsAny(r.Raw, "\r\n") || !utf8.Valid(r.Raw) || !json.Valid(r.Raw) {
+		return errors.New("invalid NDJSON record")
 	}
 	f := w.files[r.Signal]
 	if f == nil {
@@ -98,6 +112,7 @@ func (w *Writer) Append(r Record) error {
 	if len(f.buf) == 0 || r.Time > f.hi {
 		f.hi = r.Time
 	}
+	f.pending++
 	f.buf = append(f.buf, r.Raw...)
 	f.buf = append(f.buf, '\n')
 	if len(f.buf) >= frameSize {
@@ -126,6 +141,8 @@ func (w *Writer) publish(f *file) error {
 	}
 	f.digest.Write(e[:])
 	f.offset += uint64(len(b))
+	f.published += f.pending
+	f.pending = 0
 	f.buf = f.buf[:0]
 	return nil
 }

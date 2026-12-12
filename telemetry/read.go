@@ -31,8 +31,8 @@ type cursor struct{ offset, index int64 }
 // FollowDir advances a separate cursor for each signal. Only complete
 // published index entries count. A sealed run receives one final pass.
 func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yield func(Record) error, progress func() error) error {
-	if idle <= 0 {
-		return errors.New("expected a positive idle timeout")
+	if idle < 0 {
+		return errors.New("expected a nonnegative idle timeout")
 	}
 	positions := make(map[string]cursor)
 	last := time.Now()
@@ -65,7 +65,7 @@ func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yie
 		if markerErr == nil {
 			return ErrIncomplete
 		}
-		if time.Since(last) >= idle {
+		if idle > 0 && time.Since(last) >= idle {
 			return fmt.Errorf("%w after %s idle", ErrIncomplete, idle)
 		}
 		select {
@@ -77,9 +77,6 @@ func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yie
 }
 
 func scanDir(ctx context.Context, dir string, q *Query, yield func(Record) error, positions map[string]cursor) error {
-	if q.Limit < 0 {
-		return nil
-	}
 	if err := q.Validate(); err != nil {
 		return err
 	}
@@ -200,7 +197,7 @@ func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path st
 		}
 		if n > size-off {
 			if sealed {
-				return io.ErrUnexpectedEOF
+				return errors.Join(damaged, io.ErrUnexpectedEOF)
 			}
 			return nil
 		}

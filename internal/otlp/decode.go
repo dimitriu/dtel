@@ -2,6 +2,7 @@
 package otlp
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,13 +12,15 @@ import (
 	"strings"
 	"time"
 
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/telemetry"
 	common "go.opentelemetry.io/proto/otlp/common/v1"
 	logs "go.opentelemetry.io/proto/otlp/logs/v1"
 	metrics "go.opentelemetry.io/proto/otlp/metrics/v1"
 	trace "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type row map[string]any
@@ -186,6 +189,34 @@ type point interface {
 	GetAttributes() []*common.KeyValue
 }
 
+// Project exemplars the same way for numeric points and distributions.
+// Move them out of the decoded point so protojson cannot emit them a
+// second time with base64 trace and span IDs.
+func takeExemplars(p point) []row {
+	var examples []*metrics.Exemplar
+	switch v := p.(type) {
+	case *metrics.NumberDataPoint:
+		examples, v.Exemplars = v.Exemplars, nil
+	case *metrics.HistogramDataPoint:
+		examples, v.Exemplars = v.Exemplars, nil
+	case *metrics.ExponentialHistogramDataPoint:
+		examples, v.Exemplars = v.Exemplars, nil
+	}
+	var out []row
+	for _, ex := range examples {
+		e := row{"ts": strconv.FormatUint(ex.TimeUnixNano, 10), "attr": attrs(ex.FilteredAttributes)}
+		e.ids(ex.TraceId, ex.SpanId)
+		switch v := ex.Value.(type) {
+		case *metrics.Exemplar_AsInt:
+			e["val"] = strconv.FormatInt(v.AsInt, 10)
+		case *metrics.Exemplar_AsDouble:
+			e["val"] = number(v.AsDouble)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 func points(res row, scope *common.InstrumentationScope, m *metrics.Metric, emit func(row) error) error {
 	send := func(kind string, p point, temporality metrics.AggregationTemporality) error {
 		r := base("metric", p.GetTimeUnixNano(), res, scope, p.GetAttributes())
@@ -198,6 +229,9 @@ func points(res row, scope *common.InstrumentationScope, m *metrics.Metric, emit
 		}
 		if kind == "sum" {
 			r["monotonic"] = m.GetSum().IsMonotonic
+		}
+		if examples := takeExemplars(p); len(examples) > 0 {
+			r["exemplars"] = examples
 		}
 		if n, ok := p.(*metrics.NumberDataPoint); ok {
 			switch v := n.Value.(type) {
@@ -256,25 +290,77 @@ func points(res row, scope *common.InstrumentationScope, m *metrics.Metric, emit
 	return nil
 }
 
+const maxRecords = 50_000
+
+// Even an empty repeated protobuf message allocates a Go object. Walk
+// just the message boundaries first, without materializing the tree.
+type wireBudget struct{ messages, records int }
+
+func (budget *wireBudget) check(b []byte, desc protoreflect.MessageDescriptor, depth int) error {
+	budget.messages++
+	switch desc.Name() {
+	case "LogRecord", "Span", "NumberDataPoint", "HistogramDataPoint", "ExponentialHistogramDataPoint", "SummaryDataPoint":
+		budget.records++
+	}
+	if depth > 64 || budget.messages > 200_000 || budget.records > maxRecords {
+		return errors.New("OTLP message limit exceeded")
+	}
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		b = b[n:]
+		if typ == protowire.BytesType {
+			value, k := protowire.ConsumeBytes(b)
+			if k < 0 {
+				return protowire.ParseError(k)
+			}
+			if field := desc.Fields().ByNumber(num); field != nil && field.Message() != nil {
+				if err := budget.check(value, field.Message(), depth+1); err != nil {
+					return err
+				}
+			}
+			b = b[k:]
+			continue
+		}
+		n = protowire.ConsumeFieldValue(num, typ, b)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
 // Validate and bound a whole request before publishing any of its rows.
 func batch(path string, b []byte) ([]telemetry.Record, error) {
 	opts := proto.UnmarshalOptions{RecursionLimit: 64, DiscardUnknown: true}
-	return decodeBatch(path, b, opts.Unmarshal)
+	return decodeBatch(path, b, func(data []byte, m proto.Message) error {
+		var budget wireBudget
+		if err := budget.check(data, m.ProtoReflect().Descriptor(), 1); err != nil {
+			return err
+		}
+		return opts.Unmarshal(data, m)
+	})
 }
 
 func decodeBatch(path string, b []byte, unmarshal func([]byte, proto.Message) error) ([]telemetry.Record, error) {
 	var records []telemetry.Record
-	bytes := 0
+	size := 0
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
 	err := decode(path, b, unmarshal, func(r row) error {
-		line, err := json.Marshal(r)
-		if err != nil {
+		buf.Reset()
+		if err := enc.Encode(r); err != nil {
 			return err
 		}
-		bytes += len(line)
-		if bytes > 16<<20 || len(records) >= 50000 {
+		size += buf.Len()
+		if size > 16<<20 || len(records) >= maxRecords {
 			return errors.New("expanded batch exceeds limit")
 		}
-		record, err := telemetry.Parse(line)
+		record, err := telemetry.Parse(bytes.Clone(buf.Bytes()[:buf.Len()-1]))
 		if err != nil {
 			return err
 		}

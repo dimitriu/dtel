@@ -1,4 +1,4 @@
-module dtel
+module github.com/dimitriu/dtel
 
 go 1.26.0
 

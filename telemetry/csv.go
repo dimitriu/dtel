@@ -8,6 +8,7 @@ import (
 
 // CSV projects top-level fields. Missing and null values become empty cells.
 type CSV struct {
+	dst    io.Writer
 	w      *csv.Writer
 	fields []string
 	row    []string
@@ -16,7 +17,7 @@ type CSV struct {
 
 func NewCSV(dst io.Writer, fields []string) *CSV {
 	w := csv.NewWriter(dst)
-	return &CSV{w, fields, make([]string, len(fields)), w.Write(fields)}
+	return &CSV{dst, w, fields, make([]string, len(fields)), w.Write(fields)}
 }
 
 func (c *CSV) Append(r Record) error {
@@ -48,6 +49,14 @@ func (c *CSV) Append(r Record) error {
 		default:
 			c.row[i] = string(v)
 		}
+	}
+	// A blank line is skipped by encoding/csv. Quote a lone empty cell.
+	if len(c.row) == 1 && c.row[0] == "" {
+		if err := c.Close(); err != nil {
+			return err
+		}
+		_, err := io.WriteString(c.dst, "\"\"\n")
+		return err
 	}
 	return c.w.Write(c.row)
 }

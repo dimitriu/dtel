@@ -25,8 +25,37 @@ jobs:
       - run: |
           CGO_ENABLED=0 go build -o dtel .
           sh scripts/smoke.sh ./dtel
+  integrations:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.27.5'
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+      - name: Install local database tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends sqlite3 postgresql-16 postgresql-client-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o duckdb.tar.gz
+          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  duckdb.tar.gz" | sha256sum -c -
+          mkdir tools
+          tar -xzf duckdb.tar.gz -C tools duckdb
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Check .NET ingestion, SQL and Parquet
+        env:
+          DTEL_TEST_DOTNET: '1'
+          DTEL_TEST_EXPORTS: '1'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' .
   release:
-    needs: test
+    needs: [test, integrations]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -37,9 +66,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: '1.27.5'
       - run: sh scripts/release.sh "$GITHUB_REF_NAME"
       - name: Publish tag assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "dist/$GITHUB_REF_NAME/"*
+        run: |
+          cd "dist/$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes SHA256SUMS dtel-*.tar.gz

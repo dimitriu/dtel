@@ -11,8 +11,8 @@ import (
 	"strings"
 	"syscall"
 
-	"dtel/internal/otlp"
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/internal/otlp"
+	"github.com/dimitriu/dtel/telemetry"
 )
 
 const defaultStore = "/tmp"

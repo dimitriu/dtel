@@ -5,9 +5,10 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 	"sync"
 
-	"dtel/telemetry"
+	"github.com/dimitriu/dtel/telemetry"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -20,7 +21,9 @@ type Receiver struct {
 	writer    *telemetry.Writer
 	slots     chan struct{}
 	mu        sync.Mutex
-	stats     Stats
+	rejected  int
+	retained  int64
+	failure   error
 	closed    bool
 }
 
@@ -28,39 +31,23 @@ func New(w *telemetry.Writer) *Receiver {
 	return &Receiver{writer: w, slots: make(chan struct{}, 4)}
 }
 
-// Stats counts published records and rejected requests.
-type Stats struct {
-	Logs     int `json:"logs"`
-	Spans    int `json:"spans"`
-	Metrics  int `json:"metrics"`
-	Rejected int `json:"rejected_requests"`
-}
-
-func (s *Stats) Count(record telemetry.Record) {
-	switch record.Signal {
-	case "log":
-		s.Logs++
-	case "span":
-		s.Spans++
-	case "metric":
-		s.Metrics++
-	}
-}
-
 // Finish excludes further appends even if HTTP shutdown timed out.
-func (r *Receiver) Finish() Stats {
+func (r *Receiver) Finish() (int, int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
-	return r.stats
+	return r.rejected, r.retained, r.failure
 }
 
 func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/x-protobuf")
 	reject := func(status, code int, msg string) {
-		r.mu.Lock()
-		r.stats.Rejected++
-		r.mu.Unlock()
+		// Unrelated HTTP probes did not submit telemetry.
+		if status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
+			r.mu.Lock()
+			r.rejected++
+			r.mu.Unlock()
+		}
 		// google.rpc.Status: int32 code = 1, string message = 2.
 		b := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), uint64(code))
 		b = protowire.AppendString(protowire.AppendTag(b, 2, protowire.BytesType), msg)
@@ -90,9 +77,9 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var src io.Reader = http.MaxBytesReader(w, req.Body, requestLimit)
-	switch req.Header.Get("Content-Encoding") {
+	switch strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding"))) {
 	case "", "identity":
-	case "gzip":
+	case "gzip", "x-gzip":
 		gz, err := gzip.NewReader(src)
 		if err != nil {
 			reject(400, 3, "invalid gzip header")
@@ -125,22 +112,26 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 func (r *Receiver) append(records []telemetry.Record, path string, body []byte) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.closed || r.failure != nil {
 		return false
 	}
-	stats := r.stats
-	for _, record := range records {
-		if err := r.writer.Append(record); err != nil {
+	// Fail closed after a storage error. Retrying a partially published
+	// batch in this run would duplicate its earlier frames.
+	if r.Originals != nil {
+		if r.failure = preserve(r.Originals, path, body); r.failure != nil {
 			return false
 		}
-		stats.Count(record)
 	}
-	if r.writer.Flush() != nil {
+	for _, record := range records {
+		if r.failure = r.writer.Append(record); r.failure != nil {
+			return false
+		}
+	}
+	if r.failure = r.writer.Flush(); r.failure != nil {
 		return false
 	}
-	if r.Originals != nil && preserve(r.Originals, path, body) != nil {
-		return false
+	if r.Originals != nil {
+		r.retained += int64(headerSize + len(body))
 	}
-	r.stats = stats
 	return true
 }

@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+type interrupted syscall.Signal
+
+func (s interrupted) Error() string { return "interrupted by " + syscall.Signal(s).String() }
+
 // A hook owns its process group. Only completion crosses back to the wrapper.
 type hook struct {
 	name    string
@@ -48,21 +52,25 @@ func (o *options) startHook(name string, env []string) *hook {
 }
 
 // The concurrent hook gets its shutdown allowance after the writer seals.
-func (h *hook) wait(timeout time.Duration) error {
+func (h *hook) wait(timeout time.Duration, signals <-chan os.Signal) error {
 	if h == nil {
 		return nil
 	}
+	var cause error
 	select {
 	case err := <-h.done:
 		if err != nil {
 			return fmt.Errorf("%s hook: %v", h.name, err)
 		}
 		return nil
+	case sig := <-signals:
+		cause = interrupted(sig.(syscall.Signal))
 	case <-time.After(timeout):
-		if h.process != nil {
-			_ = syscall.Kill(-h.process.Pid, syscall.SIGKILL)
-		}
-		<-h.done
-		return fmt.Errorf("%s hook timed out after %s", h.name, timeout)
+		cause = fmt.Errorf("timed out after %s", timeout)
 	}
+	if h.process != nil {
+		_ = syscall.Kill(-h.process.Pid, syscall.SIGKILL)
+	}
+	<-h.done
+	return fmt.Errorf("%s hook %w", h.name, cause)
 }

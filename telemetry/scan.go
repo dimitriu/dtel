@@ -13,6 +13,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
@@ -106,7 +107,7 @@ func (q Query) overlaps(lo, hi int64) bool {
 func (q Query) Matches(r Record) bool {
 	return q.includes(r.Signal) && q.overlaps(r.Time, r.Time) &&
 		(q.Service == "" || q.Service == r.Service) &&
-		(q.TraceID == "" || q.TraceID == r.TraceID) &&
+		(q.TraceID == "" || strings.EqualFold(q.TraceID, r.TraceID)) &&
 		(q.Match == nil || q.Match(r.Raw))
 }
 

@@ -13,16 +13,19 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -42,6 +45,19 @@ const span = `{"v":1,"ts":"1704067200000000002","signal":"span","service":"auth"
 func TestMain(m *testing.M) {
 	if os.Getenv("DTEL_TEST_ROLE") == "cli" {
 		os.Unsetenv("DTEL_TEST_ROLE")
+		// Limit only this CLI subprocess. The kernel fails actual writes
+		// past the limit without filling the machine's disk.
+		if os.Getenv("DTEL_TEST_SMALL_DISK") == "1" {
+			signal.Ignore(syscall.SIGXFSZ)
+			var limit syscall.Rlimit
+			if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+				panic(err)
+			}
+			limit.Cur = 256 << 10
+			if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+				panic(err)
+			}
+		}
 		main()
 		os.Exit(0)
 	}
@@ -330,7 +346,7 @@ func TestRequests(t *testing.T) {
 		}
 		return 2
 	})
-	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":7`) {
+	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":6`) {
 		t.Fatal(r)
 	}
 	if r := c.check(2, "", "csv", "--fields", "ts,ts_source", dir); r.out != "ts,ts_source\n42,observed\n" {
@@ -348,6 +364,9 @@ func TestMetrics(t *testing.T) {
 	hist := &metrics.Histogram{DataPoints: []*metrics.HistogramDataPoint{{TimeUnixNano: 4, Count: 3, ExplicitBounds: []float64{1}, BucketCounts: []uint64{1, 2}}}}
 	exp := &metrics.ExponentialHistogram{DataPoints: []*metrics.ExponentialHistogramDataPoint{{TimeUnixNano: 5, Count: 1, ZeroCount: 1}}}
 	summary := &metrics.Summary{DataPoints: []*metrics.SummaryDataPoint{{TimeUnixNano: 6, Count: 2, Sum: 4.5}}}
+	example := &metrics.Exemplar{TimeUnixNano: 10, TraceId: bytes.Repeat([]byte{0xab}, 16), SpanId: bytes.Repeat([]byte{0xcd}, 8), Value: &metrics.Exemplar_AsInt{AsInt: 9007199254740993}}
+	sum.DataPoints[0].Exemplars = []*metrics.Exemplar{example}
+	hist.DataPoints[0].Exemplars = []*metrics.Exemplar{example}
 	ms := []*metrics.Metric{
 		{Name: "a", Data: &metrics.Metric_Sum{Sum: sum}},
 		{Name: "b", Data: &metrics.Metric_Histogram{Histogram: hist}},
@@ -380,6 +399,22 @@ func TestMetrics(t *testing.T) {
 		if r["kind"] != want || r["ts"] != strconv.Itoa(i+2) {
 			t.Fatal(r)
 		}
+		if i == 0 || i == 2 {
+			var m struct {
+				Exemplars []struct {
+					Trace string `json:"trace_id"`
+					Span  string `json:"span_id"`
+					Value string `json:"val"`
+				}
+			}
+			must(t, json.Unmarshal([]byte(rows[i]), &m))
+			if len(m.Exemplars) != 1 || m.Exemplars[0].Trace != strings.Repeat("ab", 16) || m.Exemplars[0].Span != strings.Repeat("cd", 8) || m.Exemplars[0].Value != "9007199254740993" {
+				t.Fatalf("lost exemplar: %s", rows[i])
+			}
+			if strings.Count(rows[i], `"exemplars"`) != 1 {
+				t.Fatal("duplicate exemplars")
+			}
+		}
 		if i >= 2 && r[want] == nil {
 			t.Fatalf("missing distribution %v", r)
 		}
@@ -389,6 +424,93 @@ func TestMetrics(t *testing.T) {
 		if i == 1 && r["val"] != "0" {
 			t.Fatal(r)
 		}
+	}
+}
+
+func logRequest(t *testing.T, records ...*logs.LogRecord) []byte {
+	t.Helper()
+	data, err := proto.Marshal(&logs.LogsData{ResourceLogs: []*logs.ResourceLogs{{ScopeLogs: []*logs.ScopeLogs{{LogRecords: records}}}}})
+	must(t, err)
+	return data
+}
+
+func TestReceiverLimits(t *testing.T) {
+	c := newCLI(t)
+	dir := c.capture(t, func(_, endpoint string) int {
+		resp, err := http.Get(endpoint + "/")
+		must(t, err)
+		resp.Body.Close()
+		if resp.StatusCode != 405 {
+			t.Fatal(resp.Status)
+		}
+		for _, enc := range []string{"GZIP", "x-gzip"} {
+			if got := post(t, endpoint, "/v1/logs", protobuf, enc, compressed(t, observed(3))); got != 200 {
+				t.Fatal(got)
+			}
+		}
+		return 0
+	})
+	c.want("", "ts\n3\n3\n", "csv", "--fields", "ts", dir)
+	rows := make([]*logs.LogRecord, 50001)
+	for i := range rows {
+		rows[i] = &logs.LogRecord{TimeUnixNano: 1}
+	}
+	dir = c.capture(t, func(_, endpoint string) int {
+		for _, tc := range []struct{ n, status int }{{50000, 200}, {50001, 400}} {
+			if got := post(t, endpoint, "/v1/logs", protobuf, "gzip", compressed(t, logRequest(t, rows[:tc.n]...))); got != tc.status {
+				t.Fatalf("%d records: HTTP %d", tc.n, got)
+			}
+		}
+		return 2
+	})
+	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"logs":50000`) {
+		t.Fatal(r)
+	}
+}
+
+func TestPartialStorageFailure(t *testing.T) {
+	for _, preserve := range []bool{false, true} {
+		t.Run("preserve="+strconv.FormatBool(preserve), func(t *testing.T) {
+			c := newCLI(t)
+			c.env["DTEL_TEST_SMALL_DISK"] = "1"
+			c.env["DTEL_PRESERVE_OTLP"] = strconv.FormatBool(preserve)
+			large := make([]byte, 400<<10)
+			_, err := rand.NewChaCha8([32]byte{}).Read(large)
+			must(t, err)
+			record := func(b []byte) *logs.LogRecord {
+				return &logs.LogRecord{TimeUnixNano: 7, Body: &common.AnyValue{Value: &common.AnyValue_BytesValue{BytesValue: b}}}
+			}
+			body := logRequest(t, record(make([]byte, 64<<10)), record(large))
+			dir := c.capture(t, func(_, endpoint string) int {
+				if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(1)); got != 200 {
+					t.Fatal(got)
+				}
+				for range 2 {
+					if got := post(t, endpoint, "/v1/logs", protobuf, "", body); got != 500 {
+						t.Fatal(got)
+					}
+				}
+				return 2
+			})
+			want := "ts\n1\n7\n"
+			if preserve {
+				want = "ts\n1\n"
+				if len(readFile(t, dir, "requests.otlp")) != 5+len(observed(1)) {
+					t.Fatal("torn retained request")
+				}
+			}
+			if got := c.check(2, "", "csv", "--fields", "ts", dir); got.out != want {
+				t.Fatal(got)
+			}
+			var report struct {
+				Logs     int
+				Rejected int `json:"rejected_requests"`
+			}
+			must(t, json.Unmarshal([]byte(c.check(2, "", "report", dir).out), &report))
+			if report.Logs != strings.Count(want, "\n")-1 || report.Rejected != 2 {
+				t.Fatal(report)
+			}
+		})
 	}
 }
 
@@ -438,6 +560,11 @@ func TestLivePublication(t *testing.T) {
 				t.Fatal(got)
 			}
 			fmt.Fprintln(&want, i)
+			if i == 1 {
+				if r := c.check(2, "", "report", dir); !strings.Contains(r.diag, "final report is unavailable") {
+					t.Fatal(r)
+				}
+			}
 			if i%4 == 0 {
 				if r := c.check(2, "", "csv", "--fields", "ts", dir); r.out != want.String() {
 					t.Fatal(r)
@@ -607,7 +734,8 @@ func TestHelp(t *testing.T) {
 		c.want("", r.out, args...)
 	}
 	c.env["DTEL_HELP"] = "true"
-	c.want("", r.out)
+	c.env["DTEL_VERSION"] = "true"
+	c.check(7, "", "--", "/bin/sh", "-c", "exit 7")
 	c.want(row, row+"\n", "-h=false", "slice", "-")
 }
 
@@ -652,6 +780,33 @@ func TestPipeErrors(t *testing.T) {
 		c.check(0, row, args...)
 		c.stdout = bad
 		c.check(2, row, args...)
+	}
+}
+
+func TestReleaseInputs(t *testing.T) {
+	c := newCLI(t)
+	c.check(2, "", "--regexp", "--", "true")
+	c.want(row, "", "--regexp=--", "-f", "-")
+	cmd := c.command(t.Context(), "--store", "--", "true")
+	cmd.Dir = t.TempDir()
+	if err := cmd.Run(); cmd.ProcessState.ExitCode() != 2 {
+		t.Fatalf("missing store value executed a program: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cmd.Dir, "--")); !os.IsNotExist(err) {
+		t.Fatal("created a store named --")
+	}
+	upper := strings.Replace(row, "abcdef0123456789abcdef0123456789", "ABCDEF0123456789ABCDEF0123456789", 1)
+	c.want(upper, upper+"\n", "slice", "--trace", "abcdef0123456789abcdef0123456789", "-")
+	c.want(row+"\n"+span, "name\n\"\"\n\"\"\n", "csv", "--fields", "name", "-")
+	const input = `{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"a && b -> <nil>","trace_id":"abcdef0123456789abcdef0123456789","span_id":"abcdef0123456789","parent_span_id":"0123456789abcdef","endTimeUnixNano":"5"}]}]}]}`
+	dir := c.write(input, "--format", "otlp-json")
+	c.want("", "trace_id,span_id,parent_id\nabcdef0123456789abcdef0123456789,abcdef0123456789,0123456789abcdef\n", "csv", "--fields", "trace_id,span_id,parent_id", dir)
+	if got := c.check(0, "", "-f", dir, "&&.*<nil>"); got.out == "" {
+		t.Fatal("literal regexp did not match")
+	}
+	c.check(2, strings.Replace(input, "abcdef0123456789abcdef0123456789", "bad", 1), "write", "--format", "otlp-json")
+	if r := c.check(2, "", "write", filepath.Join(t.TempDir(), "missing.ndjson")); strings.Contains(r.diag, "dtel: "+c.env["DTEL_STORE"]) {
+		t.Fatal("allocated archive before opening input")
 	}
 }
 
@@ -804,7 +959,7 @@ func TestArchive(t *testing.T) {
 		if cut == 0 {
 			want = ""
 		}
-		if got := c.check(2, "", "slice", dir); got.out != want || !strings.Contains(got.diag, "expected") {
+		if got := c.check(2, "", "slice", dir); got.out != want || !strings.Contains(got.diag, "file has") {
 			t.Fatalf("cut at %d: %s", cut, got.diag)
 		}
 	}
@@ -1100,7 +1255,11 @@ func TestReports(t *testing.T) {
 			t.Fatal(string(b))
 		}
 		c.want("", string(b), "report", dir)
-		c.check(2, "", "--report-file", copyPath, "--", "true")
+		for _, target := range []string{copyPath, filepath.Join(t.TempDir(), "missing", "job.json")} {
+			if bad := c.check(2, "", "--report-file", target, "--", "/bin/echo", "ran"); bad.out != "" {
+				t.Fatal("ran workload with unusable report path")
+			}
+		}
 		got, _ := os.ReadFile(copyPath)
 		if !bytes.Equal(b, got) {
 			t.Fatal("overwrote a report")
@@ -1208,6 +1367,108 @@ func BenchmarkCapture(b *testing.B) {
 	b.ReportMetric(float64(latencies[(len(latencies)*95-1)/100])/1e6, "tail-p95-ms")
 }
 
+func TestShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		phase string
+		sig   syscall.Signal
+		code  int
+	}{
+		{"pre-start", syscall.SIGTERM, 143}, {"after-exit", syscall.SIGTERM, 7},
+		{"workload", syscall.SIGHUP, 129}, {"workload", syscall.SIGINT, 130}, {"workload", syscall.SIGTERM, 143},
+	} {
+		t.Run(tc.phase+"-"+tc.sig.String(), func(t *testing.T) {
+			c := newCLI(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			hooks := t.TempDir()
+			c.env["READY"] = filepath.Join(hooks, "ready")
+			const wait = `trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+: > "$READY"
+i=0
+while [ "$i" -lt 80 ]; do sleep 0.05; i=$((i+1)); done`
+			program := "exit 7"
+			if tc.phase == "workload" {
+				program = wait
+			} else {
+				must(t, os.WriteFile(filepath.Join(hooks, tc.phase), []byte("#!/bin/sh\n"+wait+"\n"), 0700))
+			}
+			copy := filepath.Join(hooks, "job.json")
+			cmd := c.command(ctx, "--hooks", hooks, "--report-file", copy, "--", "/bin/sh", "-c", program)
+			cmd.Stdin = strings.NewReader("")
+			var diag bytes.Buffer
+			cmd.Stderr = &diag
+			must(t, cmd.Start())
+			for {
+				if _, err := os.Stat(c.env["READY"]); err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					cmd.Wait()
+					t.Fatal("phase did not start", diag.String())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			must(t, cmd.Process.Signal(tc.sig))
+			err := cmd.Wait()
+			if cmd.ProcessState.ExitCode() != tc.code {
+				t.Fatalf("got %v, want exit %d: %s", err, tc.code, diag.String())
+			}
+			var r struct {
+				Directory, Capture string
+				Exit               *int `json:"exit_code"`
+			}
+			must(t, json.Unmarshal(readFile(t, hooks, "job.json"), &r))
+			if tc.phase == "pre-start" {
+				if r.Exit != nil || r.Capture != "incomplete" {
+					t.Fatal(r)
+				}
+				readFile(t, r.Directory, "incomplete")
+			} else {
+				if r.Exit == nil || *r.Exit != tc.code || r.Capture != "complete" {
+					t.Fatal(r)
+				}
+				readFile(t, r.Directory, "manifest.json")
+			}
+		})
+	}
+}
+
+func TestClosedDiagnostics(t *testing.T) {
+	c := newCLI(t)
+	rd, wr, err := os.Pipe()
+	must(t, err)
+	must(t, rd.Close())
+	defer wr.Close()
+	cmd := c.command(t.Context(), "--debug", "--", "/bin/sh", "-c", "exit 7")
+	cmd.Stderr = wr
+	if err := cmd.Run(); cmd.ProcessState.ExitCode() != 7 {
+		t.Fatal(err)
+	}
+	if r := c.check(0, "", "report"); !strings.Contains(r.out, `"exit_code":7`) {
+		t.Fatal(r)
+	}
+}
+
+func TestQuietReceiver(t *testing.T) {
+	c := newCLI(t)
+	var conn net.Conn
+	defer func() {
+		if conn != nil {
+			conn.Close()
+		}
+	}()
+	dir := c.capture(t, func(_, endpoint string) int {
+		var err error
+		conn, err = net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
+		must(t, err)
+		time.Sleep(50 * time.Millisecond)
+		return 0
+	})
+	c.want("", "", "slice", dir)
+}
+
 func TestHooks(t *testing.T) {
 	c := newCLI(t)
 	dir := t.TempDir()
@@ -1290,7 +1551,8 @@ while ! grep -q '"metrics":2' "$SNAPSHOTS"; do sleep 0.02; done
 	bad := runPath(t, c.check(2, row+"\n{", "write"))
 	c.check(2, "", "compact", "--follow", "--idle-timeout", "120ms", bad)
 	c.check(2, "", "slice", "--follow", "-")
-	c.check(2, "", "slice", "--follow", "--idle-timeout", "0s", run)
+	c.check(2, "", "slice", "--follow", "--idle-timeout", "-1s", run)
+	c.check(0, "", "slice", "--follow", "--idle-timeout", "0", run)
 }
 
 func TestSubmit(t *testing.T) {
@@ -1348,7 +1610,14 @@ func TestSubmit(t *testing.T) {
 	c.check(2, "", "submit", "--endpoint", server.URL, plain)
 	c.check(2, "", "submit", "--endpoint", server.URL)
 	c.env["DTEL_ENDPOINT"] = server.URL
+	c.check(2, "", "submit", dir)
+	c.env["DTEL_SUBMIT_ENDPOINT"] = server.URL
 	c.want("", "", "submit", dir)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	if r := c.check(2, "", "submit", "--endpoint", closed.URL+"/private-path", dir); strings.Contains(r.diag, "private-path") {
+		t.Fatal("endpoint leaked")
+	}
 	if calls.Load() != 3 {
 		t.Fatal(calls.Load())
 	}
@@ -1376,7 +1645,7 @@ func TestDestinations(t *testing.T) {
 	}
 	c := newCLI(t)
 	dir := t.TempDir()
-	const columns = "ts,service,id,body"
+	const columns = "ts,service,trace_id,body"
 	data := c.check(0, row, "csv", "--fields", columns, "-").out
 	must(t, os.WriteFile(filepath.Join(dir, "records.csv"), []byte(data), 0600))
 	tool := func(name, input string, args ...string) string {
@@ -1390,7 +1659,7 @@ func TestDestinations(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	// Keep timestamps and 64-bit IDs as text in every destination.
-	want := "1704067200000000001|pay|9007199254740993|a,\"b\"\nc"
+	want := "1704067200000000001|pay|abcdef0123456789abcdef0123456789|a,\"b\"\nc"
 	if got := tool("sqlite3", ".import --csv records.csv logs\nselect * from logs;\n", ":memory:"); got != want {
 		t.Fatal(got)
 	}
@@ -1403,7 +1672,7 @@ func TestDestinations(t *testing.T) {
 	tool("initdb", "", "-D", pg, "-U", "dtel", "-A", "trust", "--no-locale", "-E", "UTF8")
 	tool("pg_ctl", "", "-D", pg, "-l", filepath.Join(dir, "pg.log"), "-o", "-c listen_addresses='' -k .", "-w", "start")
 	defer tool("pg_ctl", "", "-D", pg, "-m", "fast", "-w", "stop")
-	sql := `CREATE TEMP TABLE logs(ts text,service text,id text,body text);
+	sql := `CREATE TEMP TABLE logs(ts text,service text,trace_id text,body text);
 \copy logs FROM 'records.csv' WITH (FORMAT csv, HEADER true)
 SELECT * FROM logs;
 `
