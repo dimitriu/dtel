@@ -8,23 +8,71 @@ The CLI, capture format and Go dependencies are unchanged.
 What is ready
 -------------
 
-* The [README](README.md) opens with the CI workflow. The
+* The [README](README.md) opens with a failing HTTP test. The
   [reference](REFERENCE.md) covers input selection, capture states,
   receiver limits, hooks, signals and replay. Release archives now
   include both files and check that they are present.
 * The README pins the last published version. Update its install example
   once v0.1.4 is available through the Go module proxy.
-* Local checks passed for the CLI examples, documentation links and
-  all seven archive builds. Only the macOS arm64 package ran locally.
+* The [two walkthroughs](examples/README.md) use the upstream revisions
+  pinned below. Each one records real tests, builds a dashboard, checks
+  telemetry relationships and demonstrates exports. The release builder
+  takes the example file list from `scripts/examples.txt`.
+* Each project README pairs terminal commands with output. Its `guide.md`
+  covers setup and detailed analysis. Use `text.sh` for job logs and
+  `dashboard.sh` for JSON. The [saved samples](examples/README.md)
+  let readers try queries without installing either application.
+* The opening test deliberately expects HTTP 200 after stopping audit.
+  Its exit 1 and complete capture came from a separate strict run.
+  The incident test below expects the 500 and continues to recovery.
+* The original macOS run and the later Debian runs are separate observations.
   The v0.1.4 GitHub matrix is still pending.
 
-Next experiment
----------------
+Debian amd64 validation
+-----------------------
 
-Start with Spring PetClinic for a repeatable end-to-end test. Use the
-existing upstream tests and the official Java agent. Keep Java, Maven
-and the external application outside the dtel build. Decide whether to
-add this workload to CI after measuring its cost on a clean runner.
+The selected [PetClinic tests](examples/petclinic/README.md) passed twice.
+The default Maven invocation discovered 83 tests. It passed 79 and skipped
+four Docker-dependent MySQL and PostgreSQL tests. Use an isolated runner
+to exercise those four. The [CI template](examples/petclinic/ci.yml) is
+opt-in. Measure it on a clean runner before scheduling regular builds.
+
+The pinned [OpenObserve demo](examples/openobserve/README.md) has no
+upstream .NET test target. Its external suite runs reporting and audit,
+checks HTTP 200, 500 and 200 across an outage and restart, then verifies
+the service edge, linked logs and metrics. The healthy-only and unsampled
+variants passed too. Keep this workload local given the advisories below.
+
+| Workload | Logs | Spans | Error spans | Metric points |
+| --- | ---: | ---: | ---: | ---: |
+| PetClinic, selected | 124 | 276 | 6 | 1,323 |
+| PetClinic, default | 233 | 511 | 8 | 2,021 |
+| OpenObserve, outage and recovery | 31 | 23 | 4 | 136 |
+
+All three completed with zero rejected requests. Both selected PetClinic
+and the OpenObserve incident were exported in all ten modes. Local OTLP
+replay reproduced the original stats. Use the full run archive to retain
+the markers, hook files and HTTP responses needed to rerun the analysis.
+
+For both captures the five-second dashboard windows matched DuckDB on
+service, completion time bucket, request count, error count and p95.
+The independent query used `read_json_objects` on the NDJSON export,
+selected SERVER spans, grouped by service and integer end time divided
+by 5,000,000,000, and used `quantile_disc` on duration in nanoseconds.
+The [dashboard guide](examples/recipes.md#build-a-report-from-smaller-queries)
+explains why server errors and error spans give different counts.
+
+These results predate the final documentation review. Rebuild and verify
+the archives from the final tree before tagging.
+
+All seven dev archives passed local verification, including content
+and mode checks for the examples. Only the Linux amd64 executable ran
+on this host. Both pinned lint commands, vet, integration tests, race
+tests and both fuzz targets passed. CLI coverage reached 104 of 104
+production functions and 91.1 percent of statements.
+
+Original macOS experiments
+--------------------------
 
 Two unmodified applications ran under dtel on macOS arm64. Both captures
 finished with zero rejected requests.

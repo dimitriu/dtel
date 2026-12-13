@@ -1,246 +1,152 @@
-dtel — Disposable telemetry
-===========================
-
-Run integration tests in CI
----------------------------
-
-    dtel -- ./integration.sh
-
-Put dtel before your usual test command to capture OpenTelemetry logs,
-spans and metrics. Your tests or the application under test must already
-export them over OTLP/HTTP with Protocol Buffers.
-
-dtel starts a local receiver and prints the run directory. When the
-command exits, dtel finishes the capture, prints a summary and exits.
-Both messages go to stderr. A failing command keeps its exit status.
-
-    dtel: /tmp/59c1dc4652964ba8a90745b2a9871234
-    dtel: exit=1 elapsed=2.341s logs=1482 spans=328 metrics=46 rejected=0
-
-In CI, add `--report-file` to the test step. Give each job a fresh path.
-dtel never overwrites an existing report.
-
-    dtel --report-file job.json -- ./integration.sh
-
-Run the reporting step on the same runner, even when the tests fail.
-Use `jq` to get this job's run directory, then check the counts and
-search for errors.
-
-    run=$(jq -er '.directory' job.json) || exit 1
-    dtel stats "$run"
-    dtel -f "$run" 'ERROR'
-
-Save the run directory as a CI artifact. Use `dtel report "$run"` to
-read the [final report](REFERENCE.md#reports-and-exit-status) later.
-It records the test result and the capture outcome separately.
-
-
-What gets captured
-------------------
-
-dtel sets `OTEL_EXPORTER_OTLP_ENDPOINT` to the local receiver and
-`OTEL_EXPORTER_OTLP_PROTOCOL` to `http/protobuf`. It clears inherited
-OTLP endpoint, protocol, compression and credential overrides. Your
-application still chooses which exporters to enable.
-
-Services started by the tests can inherit these settings. A service
-that's already running keeps its own. If your application uses different
-variable names, map them in `integration.sh` before starting it.
-
-    export APP_OTLP_URL="$OTEL_EXPORTER_OTLP_ENDPOINT"
-    export APP_OTLP_PROTOCOL="$OTEL_EXPORTER_OTLP_PROTOCOL"
-
-Console output stays on stdout and stderr. Wait for services to flush
-their telemetry before the script exits. Exports sent after the receiver
-closes are lost, even if the report says `complete`.
-
-Searchable rows omit some details, including span events and links.
-Use `--preserve-otlp` to keep the original exports for replay. See
-[row formats](scripts/README.md#row-formats) and
-[receiver limits](REFERENCE.md#receiver-limits).
-
-
-Search and export
------------------
-
-    dtel '(?i)error|timeout'
-    dtel -f "$run" --service checkout --signal log --limit 10 'timeout'
-
-The first search covers all your runs in the store (`/tmp` by default).
-The second selects up to ten matching logs from one service in one run.
-dtel matches a Go regular expression against the full JSON record and
-prints one match per line (NDJSON).
-
-    {"attr":{},"body":"timeout","res":{"service.name":"checkout"},"service":"checkout","signal":"log","ts":"42","v":1}
-
-Put options before the pattern and quote it for the shell. `dtel make`
-searches for `make`. `dtel -- make` runs it. Use `--regexp` for patterns
-that look like commands, flags or paths.
-
-Which operations failed most often? Count spans with error status
-by service and operation.
-
-    dtel slice --signal span "$run" |
-      jq -r 'select(.status == "ERROR") | [.service, .name] | @tsv' |
-      sort | uniq -c | sort -rn
-
-List the metrics seen in the last ten minutes across the store.
-
-    dtel --signal metric --from 10m | jq -r '.name' | sort -u
-
-See [22 jq pipelines](testdata/jq/JQ-REPORT.md) for more examples,
-including percentiles, time windows and joins.
-
-For CSV, give the top-level fields in column order.
-
-    dtel csv --signal span --fields service,name,duration_ns "$run" > spans.csv
-
-CSV preserves formula prefixes and embedded NUL bytes. Import untrusted
-columns as text with formulas disabled. See the
-[spreadsheet recipe](scripts/README.md#spreadsheet-export) and
-[SQLite, PostgreSQL and Parquet exports](scripts/README.md#export-recipes).
-
-
-Follow a run
-------------
-
-In another terminal, set `run` to the directory printed at startup.
-The final report only becomes available when the run finishes.
-
-    run=/tmp/59c1dc4652964ba8a90745b2a9871234
-    dtel stats "$run"
-
-`stats` prints a snapshot of the counts so far. Use `stats --follow`
-for running totals or `slice --follow` to stream individual records.
-
-    dtel stats --follow "$run"
-    dtel slice --follow "$run"
-
-Both include existing records and finish when the capture closes.
-Outside a wrapped command, five idle minutes end the wait with status 2.
-Use `--idle-timeout 0` for longer pauses. See
-[live and incomplete runs](REFERENCE.md#live-and-incomplete-runs).
-
-
-Hooks and markers
------------------
-
-To save counts while the tests run, create `.dtel/after-start` in your
-project with this script.
-
-    #!/bin/sh
-    exec "$DTEL_BIN" stats --follow > "$DTEL_DIR/stats.ndjson"
-
-Inside `integration.sh`, mark the start of checkout and pass its trace
-context to the service at `CHECKOUT_URL`.
-
-    parent=$("$DTEL_BIN" mark --traceparent checkout) || exit 1
-    curl -H "traceparent: $parent" "$CHECKOUT_URL"
-
-Enable hooks only for a project you trust. Hook files must be regular
-executables. dtel rejects symlinks.
-
-    chmod +x .dtel/after-start
-    dtel --hooks .dtel --report-file hooks.json -- ./integration.sh
-
-Each marker has its own JSON file. After the run, read the saved counts
-and markers with `jq`.
-
-    run=$(jq -er '.directory' hooks.json) || exit 1
-    jq . "$run/stats.ndjson" "$run"/markers/*.json
-
-See [hooks and environment](REFERENCE.md#hooks-and-environment) for
-`pre-start`, `after-start` and `after-exit`.
-
-
-Send a saved run
-----------------
-
-To replay a capture to ClickStack or another OTLP/HTTP collector,
-retain the original protobuf requests. They can contain sensitive data.
-
-    dtel --preserve-otlp --report-file replay.json -- ./integration.sh
-
-`submit` requires a complete capture. Set `COLLECTOR_URL` to the collector's
-base URL. For authentication, use HTTPS and supply
-`OTEL_EXPORTER_OTLP_HEADERS` through your CI secrets.
-
-    run=$(jq -er '.directory' replay.json) || exit 1
-    dtel submit --endpoint "$COLLECTOR_URL" "$run"
-
-If submission stops at batch 3, confirm that the collector accepted
-no records from that batch before you resume there.
-
-    dtel submit --endpoint "$COLLECTOR_URL" --from-batch 3 "$run"
-
-Resending after a lost response or partial rejection can duplicate
-records. See [replay and retries](REFERENCE.md#replay-and-retries).
-
-
-Storage and configuration
--------------------------
-
-Each capture or `write` creates a unique run directory under `/tmp` by
-default. Use a local filesystem with advisory locking and hard links.
-Set `DTEL_STORE` to keep a project's runs together.
-
-    export DTEL_STORE="$PWD/runs"
-    dtel -- ./integration.sh
-    dtel --debug 'ERROR'
-
-Command-line options override environment defaults. The wrapped command
-and its hooks get the current run directory in `DTEL_DIR`. Without an
-explicit file or run, dtel uses the first applicable source in each row.
-
-| Command | Default input, in order |
+# dtel - Disposable telemetry
+
+Run a command under dtel to capture its OpenTelemetry logs, spans and
+metrics in a local directory. In this [example](examples/README.md#reproduce-the-failing-test),
+a service stops during the test.
+
+```sh
+dtel --report-file job.json -- ./integration.sh
+```
+
+```text
+dtel: /tmp/3476f5886e08641dfd82f25c48a631c8
+GET /reports/build: expected HTTP 200, got 500
+dtel: exit=1 elapsed=1.481s logs=21 spans=14 metrics=94 rejected=0
+```
+
+**Why did the request fail?** Read the captured logs with jq.
+
+```sh
+run=$(jq -er .directory job.json)
+dtel -f "$run" --signal log Error | jq -r .body
+```
+
+```text
+BuildReport failed after 77.8ms
+Request failed: GET /reports/build
+Dependency dotnet_demo-audit-service unreachable at http://localhost:6013/audit/query
+An unhandled exception has occurred while executing the request.
+```
+
+Reporting could not reach audit on port 6013. dtel returned the test's
+exit code and kept the capture on disk.
+
+Use a new report path each time. If `job.json` exists, dtel stops before
+starting the command.
+
+[Try the saved data](examples/README.md) |
+[Reproduce this failure](examples/README.md#reproduce-the-failing-test) |
+[Install dtel](#build-and-install) |
+[CLI reference](REFERENCE.md)
+
+## Will it work with my tests?
+
+Your application must already export **OTLP/HTTP with Protocol Buffers**.
+dtel starts a loopback receiver and sets the endpoint and protocol for
+the command and its children. Console output stays on stdout and stderr.
+No separate collector is needed.
+
+Replace `./integration.sh` with your test command. Start services inside
+the wrapper and wait for them to flush before the command exits.
+[Check exporter settings](REFERENCE.md#what-gets-captured) if counts are zero.
+
+## Which operations failed?
+
+```sh
+dtel -f "$run" --signal span ERROR | jq -r .name
+```
+
+```text
+call audit-service
+BuildReport
+GET
+GET /reports/build
+```
+
+Four spans recorded errors during **one** failed request. The search
+matches a regular expression against each JSON row. Use jq for exact
+field comparisons or to join logs to the spans that produced them.
+
+| Investigate | Follow the evidence |
 | --- | --- |
-| Search | `--store`, `DTEL_STORE`, `/tmp` |
-| `slice`, `stats`, `csv` | `--store`, `DTEL_DIR`, `DTEL_STORE`, stdin |
-| `report` | `--store`, `DTEL_DIR`, `DTEL_STORE`, `/tmp` |
-| `write` | stdin |
+| [OpenObserve, .NET](examples/openobserve/README.md) | Compare a healthy request, an outage and recovery across two services. |
+| [Spring PetClinic, Java](examples/petclinic/README.md) | Find a failed SQL update behind an HTTP 200 in a passing test suite. |
 
-Save matching logs from one run in a separate store.
+## Keep the evidence in CI
 
-    dtel write --store timeouts --signal log --regexp timeout "$run"
-    dtel --store timeouts slice --limit 5
+[Install dtel](scripts/README.md#download-a-release) and jq on the runner.
+In GitHub Actions, replace `./integration.sh` with your test command.
+These steps use a fresh directory and print counts even if the tests fail.
 
-For a live or incomplete source, `write` keeps the available matches,
-marks the copy incomplete and exits 2. A pipe carries only the rows.
+```yaml
+- name: Run tests
+  run: |
+    out=$(mktemp -d)
+    echo "CAPTURE=$out" >> "$GITHUB_ENV"
+    dtel --store "$out/runs" --report-file "$out/job.json" -- ./integration.sh
+- name: Inspect the capture
+  if: always()
+  run: |
+    run=$(jq -er .directory "$CAPTURE/job.json")
+    dtel stats "$run"
+```
 
-`write` reads dtel NDJSON by default. To import OTLP JSON, supply one
-export request per file.
+Use `${{ env.CAPTURE }}` as the upload path in an always-run artifact step.
+Keep captures private. They can contain sensitive application data.
+See the [complete workflow with upload](examples/petclinic/ci.yml).
+For the opening example, compare the test exit with the capture state.
 
-    dtel write --format otlp-json logs.json
+```sh
+jq -c '{exit_code,capture,rejected_requests}' job.json
+```
 
-The [import example](scripts/README.md#import-an-otlp-json-request)
-includes a sample log you can use without an instrumented application.
-See [selecting inputs](REFERENCE.md#selecting-inputs) or run
-`dtel --help` for all options.
+```text
+{"exit_code":1,"capture":"complete","rejected_requests":0}
+```
 
+```sh
+run=$(jq -er .directory job.json)
+dtel stats "$run" | jq -c '{logs,spans,span_errors,metrics}'
+```
 
-Build and install
------------------
+```text
+{"logs":21,"spans":14,"span_errors":4,"metrics":94}
+```
 
-In CI, [download and verify a release](scripts/README.md#download-a-release)
-for your runner and put `dtel` on its `PATH`. The binary runs without Go
-or a separate collector. Archives cover Linux and macOS on amd64 and
-arm64, plus FreeBSD, OpenBSD and NetBSD on amd64.
+Here `metrics` counts data points. A complete capture can still miss
+late exports. A rejected request makes the capture incomplete, and
+published rows remain readable.
 
-With Go 1.26 or later, install a specific release by tag. Make sure
-Go's binary directory is on your `PATH`.
+* [Follow a running job](REFERENCE.md#live-and-incomplete-runs) with
+  `dtel stats --follow "$run"` or stream rows with `dtel slice --follow "$run"`.
+* [Print a CI report](examples/README.md#terminal-reports) or
+  [combine dashboard queries](examples/recipes.md#build-a-report-from-smaller-queries).
+* [Export the run](examples/recipes.md#export-destinations) to files or
+  databases. For [OTLP replay](REFERENCE.md#replay-and-retries), add
+  `--preserve-otlp` before the command starts.
 
-    CGO_ENABLED=0 go install github.com/dimitriu/dtel@v0.1.3
-    dtel --version
+## Build and install
 
-You can also use `@latest`, but it can take time for a new tag to appear
-on the Go module proxy.
+[Download and verify a release](scripts/README.md#download-a-release)
+for Linux or macOS on amd64 or arm64, or FreeBSD, OpenBSD or NetBSD on
+amd64. Put the binary on PATH. The binary runs without Go.
 
-From a checkout, build the whole package in the repository root.
+With Go 1.26 or later, install the published CLI by tag. This installs
+only the binary. The [saved samples](examples/README.md) are in this
+checkout and in archives starting with v0.1.4.
 
-    CGO_ENABLED=0 go build -o dtel .
-    ./dtel --version
+```sh
+CGO_ENABLED=0 go install github.com/dimitriu/dtel@v0.1.3
+```
 
-See [local installation](REFERENCE.md#local-installation) to put the
-binary on your `PATH`. From a checkout you can also
-[run the tests](scripts/README.md#testing) and
-[build all seven archives](scripts/README.md#release-archives).
+From this checkout, build the binary and put it on PATH for this shell.
+
+```sh
+CGO_ENABLED=0 go build -o dtel .
+export PATH="$PWD:$PATH"
+dtel --version
+```
+
+[Local installation](REFERENCE.md#local-installation) |
+[Tests](scripts/README.md#testing) |
+[Release archives](scripts/README.md#release-archives)

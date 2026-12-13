@@ -144,14 +144,19 @@ Tail time runs from just before the producer exits until dtel returns.
 # Download a release
 
 In an empty directory on Linux amd64, use the GitHub CLI to download one
-archive and its checksums. Set version to a specific tag to pin a CI job.
+archive and its checksums. Run the block in a script or subshell.
+Set version to a specific tag to pin a CI job. The full archive includes
+the samples starting with v0.1.4. Earlier releases require a separate
+copy of the [examples directory](../examples/README.md). In GitHub
+Actions, set `GH_TOKEN` to `${{ github.token }}` for the download step
+and grant read access to repository contents.
 
     set -eu
     version=$(gh release view -R dimitriu/dtel --json tagName --jq .tagName)
     archive="dtel-$version-linux-amd64.tar.gz"
     gh release download "$version" -R dimitriu/dtel -p "$archive" -p SHA256SUMS
     awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c -
-    tar -xzf "$archive" dtel
+    tar -xzf "$archive"
     ./dtel --version
 
 
@@ -199,6 +204,11 @@ the verification. Versioned builds select Go 1.27.5 automatically.
 Each archive in dist/dev is named dtel-dev-TARGET.tar.gz. The targets
 are linux-amd64, linux-arm64, darwin-amd64, darwin-arm64, freebsd-amd64,
 openbsd-amd64 and netbsd-amd64. Darwin means macOS.
+
+The release builder includes only the example files named in
+`scripts/examples.txt`. Add new walkthrough files there. Keep generated
+captures and dependency directories outside the checkout. Verification
+checks that the example scripts and hooks are executable.
 
 Verification requires exactly seven archives, checks SHA256SUMS and
 reads each binary's build settings with go version -m. Locally it runs

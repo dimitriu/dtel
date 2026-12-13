@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 )
 
 func main() {
@@ -37,7 +38,7 @@ func add(tw *tar.Writer, name string) (err error) {
 		return err
 	}
 	mode := int64(0644)
-	if name == "dtel" || name == "smoke.sh" {
+	if name == "dtel" || strings.HasSuffix(name, ".sh") || strings.Contains(name, "/hooks/") {
 		mode = 0755
 	}
 	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: info.Size(), Format: tar.FormatUSTAR}); err != nil {

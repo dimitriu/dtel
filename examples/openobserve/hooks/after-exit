@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+printf '%s\n' "$DTEL_EXIT_CODE" >"$DTEL_DIR/test-exit-code"
+exec "$DTEL_BIN" stats >"$DTEL_DIR/after-command.ndjson"

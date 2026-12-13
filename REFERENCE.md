@@ -249,3 +249,100 @@ install it for your user and check the version.
     install -m 755 dtel "$HOME/.local/bin/dtel"
     export PATH="$HOME/.local/bin:$PATH"
     dtel --version
+
+
+What gets captured
+------------------
+
+dtel sets `OTEL_EXPORTER_OTLP_ENDPOINT` to the local receiver and
+`OTEL_EXPORTER_OTLP_PROTOCOL` to `http/protobuf`. It clears inherited
+OTLP endpoint, protocol, compression and credential overrides. Your
+application still chooses which exporters to enable.
+
+Services started by the tests can inherit these settings. A service
+that's already running keeps its own. If your application uses different
+variable names, map them in `integration.sh` before starting it.
+
+    export APP_OTLP_URL="$OTEL_EXPORTER_OTLP_ENDPOINT"
+    export APP_OTLP_PROTOCOL="$OTEL_EXPORTER_OTLP_PROTOCOL"
+
+Console output stays on stdout and stderr. Wait for services to flush
+their telemetry before the script exits. Exports sent after the receiver
+closes are lost, even if the report says `complete`.
+
+Searchable rows omit some details, including span events and links.
+Use `--preserve-otlp` to keep the original exports for replay. See
+[row formats](scripts/README.md#row-formats) and
+[receiver limits](#receiver-limits).
+
+
+Hooks and markers
+-----------------
+
+To save counts while the tests run, create `.dtel/after-start` in your
+project with this script.
+
+    #!/bin/sh
+    exec "$DTEL_BIN" stats --follow > "$DTEL_DIR/stats.ndjson"
+
+Inside `integration.sh`, mark the start of checkout and pass its trace
+context to the service at `CHECKOUT_URL`.
+
+    parent=$("$DTEL_BIN" mark --traceparent checkout) || exit 1
+    curl -H "traceparent: $parent" "$CHECKOUT_URL"
+
+Enable hooks only for a project you trust. Hook files must be regular
+executables. dtel rejects symlinks.
+
+    chmod +x .dtel/after-start
+    dtel --hooks .dtel --report-file hooks.json -- ./integration.sh
+
+Each marker has its own JSON file. After the run, read the saved counts
+and markers with `jq`.
+
+    run=$(jq -er '.directory' hooks.json) || exit 1
+    jq . "$run/stats.ndjson" "$run"/markers/*.json
+
+See [hooks and environment](#hooks-and-environment) for
+`pre-start`, `after-start` and `after-exit`.
+
+
+Storage and configuration
+-------------------------
+
+Each capture or `write` creates a unique run directory under `/tmp` by
+default. Use a local filesystem with advisory locking and hard links.
+Set `DTEL_STORE` to keep a project's runs together.
+
+    export DTEL_STORE="$PWD/runs"
+    dtel -- ./integration.sh
+    dtel --debug 'ERROR'
+
+Command-line options override environment defaults. The wrapped command
+and its hooks get the current run directory in `DTEL_DIR`. Without an
+explicit file or run, dtel uses the first applicable source in each row.
+
+| Command | Default input, in order |
+| --- | --- |
+| Search | `--store`, `DTEL_STORE`, `/tmp` |
+| `slice`, `stats`, `csv` | `--store`, `DTEL_DIR`, `DTEL_STORE`, stdin |
+| `report` | `--store`, `DTEL_DIR`, `DTEL_STORE`, `/tmp` |
+| `write` | stdin |
+
+Save matching logs from one run in a separate store.
+
+    dtel write --store timeouts --signal log --regexp timeout "$run"
+    dtel --store timeouts slice --limit 5
+
+For a live or incomplete source, `write` keeps the available matches,
+marks the copy incomplete and exits 2. A pipe carries only the rows.
+
+`write` reads dtel NDJSON by default. To import OTLP JSON, supply one
+export request per file.
+
+    dtel write --format otlp-json logs.json
+
+The [import example](scripts/README.md#import-an-otlp-json-request)
+includes a sample log you can use without an instrumented application.
+See [selecting inputs](#selecting-inputs) or run
+`dtel --help` for all options.
