@@ -96,6 +96,14 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	// A background shell can start the test runner with INT ignored.
+	// Give its subprocesses normal signal dispositions. TestIgnoredSignals
+	// sets up the ignored case explicitly in its own child.
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if signal.Ignored(sig) {
+			signal.Notify(make(chan os.Signal, 1), sig)
+		}
+	}
 	os.Exit(m.Run())
 }
 
