@@ -158,9 +158,11 @@ archive and its checksums. Set version to a specific tag to pin a CI job.
 # Release archives
 
 To validate a branch already on GitHub, dispatch the full suite manually.
-Manual runs build dev archives with read-only permissions and cannot publish.
+Manual runs use read-only permissions and cannot publish. Omit version
+for a dev build, or pass the intended version to test the release files
+before creating a tag.
 
-    gh workflow run release.yml --ref release-branch
+    gh workflow run release.yml --ref release-branch -f version=v0.1.3
 
 Automatic checks run on merge commits at the tip of main. Direct pushes,
 fast-forwards and squash merges skip them. Push the merge first and wait
@@ -169,9 +171,15 @@ for all seven targets, the native test suite and integrations to pass.
     git merge --no-ff -S release-branch
     git push origin main
 
-Tag that exact merge with one vX.Y.Z tag and include migration notes in
-the tag message. A tag push alone starts no workflow. Rerun all jobs on
-the original main push to build, validate and publish the tagged version.
+Before tagging, run the versioned checks on the merge and confirm the
+successful run's commit matches MERGE_SHA. Substitute the intended
+version for vX.Y.Z throughout.
+
+    gh workflow run release.yml --ref main -f version=vX.Y.Z
+
+Sign the tag on that exact commit with migration notes in its message.
+A tag push alone starts no workflow. Rerun all jobs on the original
+main push to rebuild, verify and publish the tagged version.
 
     git tag -s vX.Y.Z MERGE_SHA
     git push origin refs/tags/vX.Y.Z
