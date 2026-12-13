@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/dimitriu/dtel/telemetry"
 )
@@ -93,23 +94,26 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		return wrap(ctx, o, in, out, signals)
 	}
 
-	// Standalone commands own no subprocesses. Cancel their work and
-	// let the writer or follower publish its final state before exiting.
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	go func() {
+	// Give interrupted writers and followers time to publish their final
+	// state. An inherited descriptor can stay blocked even after Close.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- execute(ctx, o, in, out) }()
+	select {
+	case err := <-done:
+		return err
+	case sig := <-signals:
+		cancel()
+		cause := interrupted(sig.(syscall.Signal))
 		select {
-		case sig := <-signals:
-			cancel(interrupted(sig.(syscall.Signal)))
-			signal.Stop(signals)
-		case <-ctx.Done():
+		case err := <-done:
+			return errors.Join(cause, err)
+		case <-signals:
+		case <-time.After(time.Second):
 		}
-	}()
-	err := execute(ctx, o, in, out)
-	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
-	return err
 }
 
 func execute(ctx context.Context, o *options, in io.Reader, out io.Writer) error {
@@ -171,15 +175,15 @@ func write(ctx context.Context, o *options, paths []string, in io.Reader) error 
 // such as a damaged frame or a failed scan.
 func outputError(err error) error {
 	for e := err; e != nil; e = errors.Unwrap(e) {
-		if e == syscall.EPIPE {
-			return nil
-		}
 		if joined, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, cause := range joined.Unwrap() {
 				if outputError(cause) != nil {
 					return err
 				}
 			}
+			return nil
+		}
+		if errors.Unwrap(e) == nil && errors.Is(e, syscall.EPIPE) {
 			return nil
 		}
 	}

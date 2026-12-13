@@ -105,14 +105,9 @@ func (b *budget) readJSON(d *json.Decoder, field string, depth int) (any, error)
 		_, err = d.Token()
 		return list, err
 	}
-	switch field {
-	case "traceId", "spanId", "parentSpanId", "trace_id", "span_id", "parent_span_id":
+	if size := idSize(field); size != 0 {
 		if token == nil || token == "" {
 			return token, nil
-		}
-		size := 8
-		if field == "traceId" || field == "trace_id" {
-			size = 16
 		}
 		s, _ := token.(string)
 		id, err := hex.DecodeString(s)

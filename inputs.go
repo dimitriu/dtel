@@ -140,13 +140,9 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 }
 
 func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) error {
+	var stream bool
 	if path != "-" {
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		info, err := f.Stat()
+		info, err := os.Stat(path)
 		if err != nil {
 			return err
 		}
@@ -156,27 +152,43 @@ func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q tel
 			}
 			return telemetry.ScanDir(ctx, path, q, yield)
 		}
-		if !info.Mode().IsRegular() {
-			stop := context.AfterFunc(ctx, func() { f.Close() })
-			defer stop()
+		stream = !info.Mode().IsRegular()
+		if !stream {
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			in = f
 		}
-		in = f
+	} else if f, ok := in.(*os.File); ok {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		stream = !info.Mode().IsRegular()
 	}
-	// Inherited stdin can be a blocking descriptor. Closing a Go file
-	// alone cannot wake a read on every Unix pipe or terminal. Keep the
-	// blocking read away from the goroutine that owns the archive.
-	if in == os.Stdin {
-		if info, err := os.Stdin.Stat(); err == nil && !info.Mode().IsRegular() {
-			reader, writer := io.Pipe()
-			defer reader.Close()
-			stop := context.AfterFunc(ctx, func() { writer.CloseWithError(context.Cause(ctx)) })
-			defer stop()
-			go func() {
-				_, err := io.Copy(writer, os.Stdin)
-				writer.CloseWithError(err)
-			}()
-			in = reader
-		}
+	if stream {
+		// Both opening a FIFO and reading an inherited descriptor can
+		// block in the kernel. Keep them away from the archive writer.
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		stop := context.AfterFunc(ctx, func() { writer.CloseWithError(ctx.Err()) })
+		defer stop()
+		go func(src io.Reader) {
+			if path != "-" {
+				f, err := os.Open(path)
+				if err != nil {
+					writer.CloseWithError(err)
+					return
+				}
+				defer f.Close()
+				src = f
+			}
+			_, err := io.Copy(writer, src)
+			writer.CloseWithError(err)
+		}(in)
+		in = reader
 	}
 	if o.format != "otlp-json" {
 		return telemetry.Scan(ctx, in, q, yield)

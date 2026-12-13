@@ -137,7 +137,7 @@ func (w *Writer) Append(r Record) error {
 	if w.err != nil {
 		return w.err
 	}
-	if len(r.Raw) > maxRow || bytes.ContainsAny(r.Raw, "\r\n") || !utf8.Valid(r.Raw) || !json.Valid(r.Raw) {
+	if len(r.Raw) > MaxRowBytes || bytes.ContainsAny(r.Raw, "\r\n") || !utf8.Valid(r.Raw) || !json.Valid(r.Raw) {
 		return errors.New("invalid NDJSON record")
 	}
 	f := w.files[r.Signal]
@@ -221,7 +221,15 @@ func (w *Writer) Close() (err error) {
 		return err
 	}
 	path := filepath.Join(w.dir, manifestFile)
-	if err := os.WriteFile(path+".tmp", b, 0600); err != nil {
+	tmp, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(b)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
@@ -242,6 +250,10 @@ func (w *Writer) finish(aborting bool) error {
 		err = w.Flush()
 	}
 	for _, f := range w.files {
+		// Sync once at seal, never per export or frame.
+		if !aborting && err == nil {
+			err = errors.Join(f.data.Sync(), f.index.Sync())
+		}
 		err = errors.Join(err, f.data.Close(), f.index.Close())
 	}
 	err = errors.Join(err, w.encoder.Close())

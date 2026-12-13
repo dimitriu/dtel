@@ -13,6 +13,7 @@ import (
 )
 
 type supervisor struct {
+	terminal     bool
 	hooks        string
 	hookTimeout  time.Duration
 	stderr       io.Writer
@@ -106,8 +107,8 @@ func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
 	// Redirecting stdin does not detach a controlling terminal. Keep its
 	// foreground group so a command can still read /dev/tty.
 	tty, err := os.OpenFile("/dev/tty", os.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
-	group := err != nil
-	if group {
+	s.terminal = err == nil
+	if !s.terminal {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	} else {
 		tty.Close()
@@ -121,7 +122,7 @@ func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
 		return err
 	}
 	target := cmd.Process.Pid
-	if group {
+	if !s.terminal {
 		target = -target
 	}
 	s.track(target, true)
@@ -135,7 +136,7 @@ func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
 	case received := <-s.signals:
 		sig := received.(syscall.Signal)
 		s.interruption = interrupted(sig)
-		if !group {
+		if s.terminal {
 			return s.stopTerminalChild(cmd.Process, done, sig)
 		}
 		_ = syscall.Kill(target, sig)

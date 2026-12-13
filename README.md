@@ -35,11 +35,12 @@ Read the capture directory from job.json to select just that run.
 
 Save the capture directory and spans.csv as CI artifacts. The report
 records the command's exit code and capture status separately. Run
-stats on any selection to see counts for logs, spans, failed spans
-and metrics, along with the earliest and latest timestamps.
+stats on any selection for counts (logs, spans, span_errors, metrics)
+and state (running, complete or incomplete). first_ts and last_ts are
+Unix nanoseconds as strings, or null for an empty selection.
 
-In v0.1.2, stats replaces compact. Update scripts and hooks to use
-the new name. To search for the word "stats", use dtel --regexp stats.
+Since v0.1.2, use dtel stats in place of dtel compact in scripts and
+hooks. To search for either word, use --regexp stats or --regexp compact.
 
 dtel preserves a failing command's exit status. Otherwise, a signal
 that interrupts dtel's own work returns 128 plus the signal number
@@ -82,7 +83,8 @@ bodies receive HTTP 413. dtel accepts up to 50,000 records, 200,000
 messages including nested objects, 200,000 repeated scalar values and
 64 levels of nesting. Normalized rows can use up to 8 MiB each and
 16 MiB in total. The same limits apply to OTLP JSON imports.
-Record timestamps must fit signed 64-bit Unix nanoseconds.
+Record timestamps must fit signed 64-bit Unix nanoseconds. Nonempty
+trace IDs must be 16 bytes, span and parent IDs 8 bytes.
 
 Searchable span rows omit events and links. Use --preserve-otlp
 to keep the original exports for replay, including exception events.
@@ -90,7 +92,8 @@ to keep the original exports for replay, including exception events.
 Without a controlling terminal, dtel forwards INT, TERM, HUP and QUIT
 to the command's process group. The group has five seconds to finish,
 even if the main command exits sooner. A second signal forces a stop.
-dtel respects inherited settings that ignore INT or HUP.
+dtel respects inherited settings that ignore INT or HUP. It always
+handles TERM and QUIT.
 
 With a terminal, the command receives Ctrl+C and Ctrl+\ directly.
 dtel gives it five seconds to exit before forwarding INT or QUIT
@@ -157,7 +160,8 @@ records or stats to watch the counts. Both finish when the run closes.
 
 On interruption, stats emits a final line with state "incomplete".
 An interrupted write saves the rows received so far and marks its
-report incomplete.
+report incomplete. If a standalone command is stuck on a pipe,
+dtel allows one second for cleanup. A second signal ends the wait.
 
 Outside a wrapped run, five idle minutes end the command with status 2.
 A frame from any signal resets the timer, even with --signal. Use
@@ -180,6 +184,10 @@ is interrupted, dtel skips the command and records a null exit_code.
 The after-start hook runs alongside the command. When the command exits,
 dtel runs after-exit with DTEL_EXIT_CODE, drains the receiver and closes
 the capture. It then waits for after-start to finish.
+
+When the first signal arrives during after-exit, dtel forwards it to
+the hook. With a controlling terminal, it lets after-exit finish on
+INT or QUIT so a late Ctrl+C can still leave a complete report.
 
 Each hook wait defaults to five seconds. Use --hook-timeout to change it.
 The receiver has its own five-second shutdown window. A signal during

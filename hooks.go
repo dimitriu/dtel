@@ -72,12 +72,12 @@ func (s *supervisor) waitHook(h *hook) error {
 				s.interruption = interrupted(sig.(syscall.Signal))
 				// A terminal interrupt can reach dtel just after the
 				// child exits. Let after-exit finish within its deadline.
-				if h.name == "after-exit" && (sig == os.Interrupt || sig == syscall.SIGQUIT) {
+				if s.terminal && h.name == "after-exit" && (sig == os.Interrupt || sig == syscall.SIGQUIT) {
 					continue
 				}
-				// Give after-start a chance to clean up on the first
-				// signal during its final wait. A second forces a stop.
-				if h.name == "after-start" {
+				// Let a running cleanup hook handle its first signal.
+				// A second signal forces a stop.
+				if h.name == "after-start" || h.name == "after-exit" {
 					send = sig.(syscall.Signal)
 				}
 			}

@@ -45,7 +45,7 @@ Commands
 Options
   --preserve-otlp       Retain original protobuf bodies for later submission.
   --hooks DIR           Run trusted pre-start, after-start and after-exit files.
-  --hook-timeout TIME   Wait for each hook (default 5s).
+  --hook-timeout DURATION  Wait for each hook (default 5s).
   --report-file PATH    Copy the final report to a new file (capture/write).
   --store ROOT          Directory for new runs and searches (default /tmp).
   --debug               Print diagnostics to stderr. Use --debug=false to
@@ -74,8 +74,8 @@ Command options
   --traceparent         Print the marker context for a downstream request.
   --endpoint URL        Collector base URL for submit.
   --follow              After slice or stats, read new frames until seal.
-  --idle-timeout TIME   Stop after TIME without frames (5m, 0 inside a run).
-                        Set 0 to wait until the run closes.
+  --idle-timeout DURATION  Stop after this long without frames (default 5m,
+                           0 inside a run). Use 0 to wait for the seal.
   --fields LIST         Required for csv. List top-level fields in order,
                         separated by commas. Missing, null and empty values
                         become quoted empty strings.
@@ -86,7 +86,8 @@ Arguments and defaults
   Place options before the pattern or file. Common options can go on
   either side of slice, stats, csv or write. Put --fields after csv and --format
   after write. For non-boolean values, use --name VALUE or --name=VALUE.
-  TIME is an RFC3339 timestamp or a duration ago, such as 10m or 1h30m.
+  DURATION is a time span such as 10m or 1h30m.
+  TIME is an RFC3339 timestamp (fractional seconds allowed) or a duration ago.
   All filters apply together. Searches default to all runs in the store.
   Only write can combine --store with an input path.
   Without inputs, slice, stats and csv use the current run (DTEL_DIR),
@@ -250,6 +251,8 @@ func arguments(fs *flag.FlagSet, o *options, args []string) error {
 
 	if !forced {
 		switch rest[0] {
+		case "compact":
+			return errors.New("compact was renamed, use dtel stats (or --regexp compact to search)")
 		case "mark", "submit", "stats", "report", "slice", "csv", "write":
 			o.command = rest[0]
 			return commandArgs(fs, o, rest[1:])
@@ -261,7 +264,11 @@ func arguments(fs *flag.FlagSet, o *options, args []string) error {
 	}
 	o.program = rest
 	o.configEnv = make(map[string]bool)
-	fs.VisitAll(func(f *flag.Flag) { o.configEnv[envName(f.Name)] = true })
+	fs.VisitAll(func(f *flag.Flag) {
+		if key := envName(f.Name); key != "" {
+			o.configEnv[key] = true
+		}
+	})
 	return nil
 }
 
@@ -389,7 +396,10 @@ func (o *options) accepts(name string) bool {
 }
 
 func envName(name string) string {
-	if name == "endpoint" {
+	switch name {
+	case "f", "h", "help", "version":
+		return ""
+	case "endpoint":
 		return "DTEL_SUBMIT_ENDPOINT"
 	}
 	return "DTEL_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
@@ -404,7 +414,8 @@ func (o *options) environment(fs *flag.FlagSet) error {
 	var err error
 	fs.VisitAll(func(f *flag.Flag) {
 		name := f.Name
-		if err != nil || explicit[name] || name == "h" || name == "help" || name == "version" || name == "f" {
+		key := envName(name)
+		if err != nil || explicit[name] || key == "" {
 			return
 		}
 		if !o.accepts(name) {
@@ -413,7 +424,6 @@ func (o *options) environment(fs *flag.FlagSet) error {
 		if name == "run-id" && (len(o.inputs) > 0 || o.explicitStore) {
 			return
 		}
-		key := envName(name)
 		v := os.Getenv(key)
 		if v == "" {
 			return

@@ -141,6 +141,9 @@ func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals 
 			// Remove a torn or uncommitted request from the replay stream.
 			captureErr = errors.Join(captureErr, raw.Truncate(retained))
 		}
+		if captureErr == nil {
+			captureErr = raw.Sync()
+		}
 		captureErr = errors.Join(captureErr, raw.Close())
 		if captureErr == nil {
 			r.OTLPDigest = fmt.Sprintf("%x", digest.Sum(nil))
@@ -177,7 +180,7 @@ func drainReceiver(ctx context.Context, server *http.Server, served <-chan error
 	defer cancel()
 	shutdownErr := server.Shutdown(drain)
 	if shutdownErr != nil {
-		server.Close()
+		shutdownErr = errors.Join(fmt.Errorf("draining exports: %w", shutdownErr), server.Close())
 	}
 	serveErr := <-served
 	if errors.Is(serveErr, http.ErrServerClosed) {

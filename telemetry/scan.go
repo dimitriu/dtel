@@ -1,5 +1,6 @@
 // Package telemetry reads and writes dtel v1 NDJSON without changing the
 // representation of fields a query doesn't need to understand.
+// The Go API is experimental. Use the CLI and NDJSON for integrations.
 package telemetry
 
 import (
@@ -19,7 +20,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-const maxRow = 8 << 20
+// MaxRowBytes limits one NDJSON record without its line ending.
+const MaxRowBytes = 8 << 20
 
 // Record borrows the input line until the callback returns.
 // Treat Raw as read-only. Clone it before retaining it.
@@ -39,7 +41,7 @@ func Parse(line []byte) (Record, error) {
 		Trace               string `json:"trace_id"`
 		Res, Attr           *struct{}
 	}
-	if len(line) > maxRow || bytes.ContainsAny(line, "\r\n") || !utf8.Valid(line) {
+	if len(line) > MaxRowBytes || bytes.ContainsAny(line, "\r\n") || !utf8.Valid(line) {
 		return Record{}, errors.New("expected a single UTF-8 line of at most 8 MiB")
 	}
 	if err := json.Unmarshal(line, &h); err != nil {
@@ -150,7 +152,7 @@ func (q *scan) done() bool { return q.Limit > 0 && q.count >= q.Limit }
 func (q *scan) lines(ctx context.Context, src io.Reader, yield func(Record) error) error {
 	s := bufio.NewScanner(src)
 	var buf [4096]byte
-	s.Buffer(buf[:], maxRow+2)
+	s.Buffer(buf[:], MaxRowBytes+2)
 	for n := 1; ; n++ {
 		if err := ctx.Err(); err != nil {
 			return err

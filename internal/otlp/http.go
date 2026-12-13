@@ -92,8 +92,18 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		reject(415, 3, "expected application/x-protobuf")
 		return
 	}
-	if req.ContentLength > requestLimit {
+	tooLarge := func() {
 		reject(413, 8, "request exceeds 4 MiB")
+		// A client that writes before reading can lose the response to
+		// a TCP reset. Discard a bounded tail without buffering or decoding it.
+		if req.Header.Get("Expect") == "" && req.ContentLength <= 2*requestLimit {
+			if http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Second)) == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(req.Body, 2*requestLimit))
+			}
+		}
+	}
+	if req.ContentLength > requestLimit {
+		tooLarge()
 		return
 	}
 	// Wait out short bursts without buffering any additional bodies.
@@ -101,7 +111,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
 	case <-req.Context().Done():
-		reject(408, 4, "request canceled")
+		reject(408, 1, "request canceled")
 		return
 	case <-time.After(admissionTimeout):
 		reject(503, 14, "receiver busy")
@@ -109,7 +119,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	b, err := readBody(w, req)
 	if _, oversized := errors.AsType[*http.MaxBytesError](err); oversized || len(b) > requestLimit {
-		reject(413, 8, "request exceeds 4 MiB")
+		tooLarge()
 		return
 	}
 	if errors.Is(err, errCompression) {
