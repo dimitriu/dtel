@@ -77,6 +77,19 @@ func TestMain(m *testing.M) {
 				panic(err)
 			}
 		}
+		// Hold the export open until Go has delivered TERM to all subscribers,
+		// including the wrapper. Sending the signal alone does not ensure this.
+		if path := os.Getenv("DTEL_TEST_TERM_ACK"); path != "" && os.Args[0] != watcherName {
+			term := make(chan os.Signal, 1)
+			signal.Notify(term, syscall.SIGTERM)
+			go func() {
+				<-term
+				signal.Stop(term)
+				if err := os.WriteFile(path, nil, 0600); err != nil {
+					panic(err)
+				}
+			}()
+		}
 		// Limit only this CLI subprocess. The kernel fails actual writes
 		// past the limit without filling the machine's disk.
 		if os.Getenv("DTEL_TEST_SMALL_DISK") == "1" {
@@ -95,6 +108,14 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	}
+	// A background shell can start the test runner with INT ignored.
+	// Give its subprocesses normal signal dispositions. TestIgnoredSignals
+	// sets up the ignored case explicitly in its own child.
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if signal.Ignored(sig) {
+			signal.Notify(make(chan os.Signal, 1), sig)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -2314,6 +2335,8 @@ sleep 0.1
 echo done > "$DTEL_DIR/finished"
 `), 0700))
 			}
+			ack := filepath.Join(t.TempDir(), "term")
+			c.env["DTEL_TEST_TERM_ACK"] = ack
 			cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`)
 			// Hold a real export open until the listening socket has closed.
 			addr := strings.TrimPrefix(endpoint, "http://")
@@ -2328,6 +2351,18 @@ echo done > "$DTEL_DIR/finished"
 				time.Sleep(10 * time.Millisecond)
 			}
 			must(t, cmd.Process.Signal(syscall.SIGTERM))
+			deadline := time.Now().Add(4 * time.Second)
+			for {
+				_, err := os.Stat(ack)
+				if !errors.Is(err, os.ErrNotExist) {
+					must(t, err)
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("TERM not delivered during drain")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			finish()
 			if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 143 {
 				t.Fatalf("interrupted drain: %v", err)
