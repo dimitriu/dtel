@@ -2441,15 +2441,19 @@ echo hook-finished
 		switch runtime.GOOS {
 		case "darwin", "freebsd":
 			cmd.Args = []string{script, "-q", "/dev/null", "/bin/sh", "-c", run}
-		case "linux", "netbsd":
+		case "linux":
 			cmd.Args = []string{script, "-qec", run, "/dev/null"}
-		case "openbsd":
-			// script(1) maps any failure to 1. Save dtel's status in the
+		case "netbsd", "openbsd":
+			// script(1) can lose the command's exit code. Save it in the
 			// shell, which must also survive the group interrupt case.
 			status = filepath.Join(t.TempDir(), "exit")
 			cmd.Env = append(cmd.Env, "TEST_STATUS="+status)
-			// With a pipe as stdin, OpenBSD script starts the PTY at 0 baud.
-			cmd.Args = []string{script, "-c", `stty 9600 sane min 1 time 0 || exit 1; trap : INT; ` + invoke + `; echo $? > "$TEST_STATUS"`, "/dev/null"}
+			command := `trap : INT; ` + invoke + `; echo $? > "$TEST_STATUS"`
+			if runtime.GOOS == "openbsd" {
+				// With a pipe as stdin, OpenBSD script starts the PTY at 0 baud.
+				command = "stty 9600 sane min 1 time 0 || exit 1; " + command
+			}
+			cmd.Args = []string{script, "-c", command, "/dev/null"}
 		default:
 			cancel()
 			t.Skip("unsupported script syntax")
