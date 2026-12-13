@@ -6,24 +6,32 @@ permissions:
   contents: read
 jobs:
   merge:
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
       merged: ${{ steps.head.outputs.merged }}
       version: ${{ steps.head.outputs.version }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: head
         name: Check for a merge commit and its release tag
         run: |
-          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
-            echo "merged=true" >> "$GITHUB_OUTPUT"
-            version=$(git tag --points-at HEAD --list 'v[0-9]*')
-            echo "version=$version" >> "$GITHUB_OUTPUT"
+          if ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "::notice::No merge commit at the tip of main. Tests and release skipped."
+            exit 0
+          fi
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          versions=$(git tag --points-at HEAD | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/')
+          if [[ "$versions" == *$'\n'* ]]; then
+            echo "::warning::Multiple release tags on this merge. Publication skipped."
+          elif [[ -n "$versions" ]]; then
+            echo "version=$versions" >> "$GITHUB_OUTPUT"
           fi
   test:
+    timeout-minutes: 20
     needs: merge
     if: needs.merge.outputs.merged == 'true'
     strategy:
@@ -31,10 +39,10 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
       - name: Check formatting
@@ -56,17 +64,18 @@ jobs:
           CGO_ENABLED=0 go build -o dtel .
           sh scripts/smoke.sh ./dtel
   integrations:
+    timeout-minutes: 15
     needs: merge
     if: needs.merge.outputs.merged == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
-      - uses: actions/setup-dotnet@v6.1.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '11.0.x'
       - name: Install local database tools
@@ -87,6 +96,8 @@ jobs:
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         run: go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' .
   release:
+    timeout-minutes: 20
+    concurrency: release-${{ github.sha }}
     needs: [merge, test, integrations]
     if: needs.merge.outputs.version != ''
     env:
@@ -95,10 +106,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
       - run: sh scripts/release.sh "$VERSION"
@@ -107,4 +118,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "dist/$VERSION"
-          gh release create "$VERSION" --verify-tag --generate-notes SHA256SUMS dtel-*.tar.gz
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Checking previously published assets for $VERSION"
+            gh release download "$VERSION" --dir published
+            cmp SHA256SUMS published/SHA256SUMS
+            (cd published && sha256sum --check SHA256SUMS)
+          else
+            gh release create "$VERSION" --verify-tag --notes-from-tag SHA256SUMS dtel-*.tar.gz
+          fi

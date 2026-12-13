@@ -30,4 +30,6 @@ if command -v curl >/dev/null 2>&1; then
   grep -q '"logs":1' "$work/export.json"
   dtel --signal log '"ts":"42"' > "$work/result"
   grep -q '"ts_source":"observed"' "$work/result"
+else
+  echo "smoke: skipped the OTLP receiver test (curl unavailable)" >&2
 fi

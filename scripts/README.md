@@ -84,6 +84,11 @@ It starts a temporary PostgreSQL instance on a private Unix socket.
     DTEL_TEST_DOTNET=1 go test -count=1 -run '^TestDotnet$' .
     DTEL_TEST_EXPORTS=1 go test -count=1 -run '^TestDestinations$' .
 
+The [jq test report](../testdata/jq/JQ-REPORT.md) includes 22 shell
+pipelines and instructions for comparing them with DuckDB or Python.
+The [SQL catalogue](../testdata/jq/JQ-REPORT-clickstack-catalogue.md)
+lists the ClickStack queries behind those comparisons.
+
 The capture benchmark posts batches of 1,000 synthetic log records.
 Tail time runs from just before the producer exits until dtel returns.
 
@@ -93,17 +98,25 @@ Tail time runs from just before the producer exits until dtel returns.
 
 # Release archives
 
-GitHub runs the suite when a merge commit lands on main. For a release,
-sign the merge commit and tag it, then push both refs together. A tag
-pushed on its own does not start a workflow.
+Run the tests above and build all seven archives before merging.
+GitHub runs the suite only when the tip of main is a merge commit.
+Direct pushes, fast-forwards and squash merges skip the suite.
+
+For a release, use one vX.Y.Z tag with three numeric components.
+Include migration notes in its message. Push both refs together.
 
     git merge --no-ff -S release-branch
-    git tag -s vX.Y.Z -m "dtel vX.Y.Z"
+    git tag -s vX.Y.Z
     git push --atomic origin main refs/tags/vX.Y.Z
 
-Build and verify all seven archives, or repeat just the verification.
+A tag alone starts no workflow. For a late tag, rerun all jobs on
+the original main run so the merge check can see it. Reruns verify
+existing assets. If a code change is needed, use a new version.
 
-    sh scripts/release.sh dev
+Build all seven archives with the release toolchain, or repeat just
+the verification. Versioned builds select Go 1.27.5 automatically.
+
+    GOTOOLCHAIN=go1.27.5 sh scripts/release.sh dev
     sh scripts/verify.sh dev
 
 Each archive in dist/dev is named dtel-dev-TARGET.tar.gz. The targets
@@ -112,6 +125,7 @@ openbsd-amd64 and netbsd-amd64. Darwin means macOS.
 
 Verification checks SHA256SUMS and reads each binary's build settings
 with go version -m. The script runs only the host's matching binary.
+On other hosts it prints a notice after the static checks.
 
 To test another target, copy its verified archive to a matching machine
 or VM. For example, on FreeBSD amd64, run the following in a fresh

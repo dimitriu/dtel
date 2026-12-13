@@ -15,6 +15,7 @@ trap 'rm -rf "$stage"' EXIT
     shasum -a 256 -c SHA256SUMS
   fi
 )
+executed=false
 for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 openbsd-amd64 netbsd-amd64; do
   name=dtel-$version-$target.tar.gz
   grep -Fq "  $name" "$out/SHA256SUMS"
@@ -31,7 +32,11 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 op
     test "$(env -i PATH="$PATH" "$dir/dtel" --version)" = "dtel $version"
     sh "$dir/smoke.sh" "$dir/dtel"
     echo "$target: passed"
+    executed=true
   else
     echo "$target: build metadata verified, not executed"
   fi
 done
+if [ "$executed" = false ]; then
+  echo "$host: checksums and build settings verified, no matching binary to run" >&2
+fi
