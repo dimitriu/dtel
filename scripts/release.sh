@@ -31,6 +31,15 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 op
       printf '\n%s\n' "$name"
       cat "$dir/LICENSE"
       if [ -f "$dir/NOTICE" ]; then cat "$dir/NOTICE"; fi
+      if [ -f "$dir/PATENTS" ]; then cat "$dir/PATENTS"; fi
+      case "$name" in
+        github.com/klauspost/compress@*)
+          for file in internal/snapref/LICENSE zstd/internal/xxhash/LICENSE.txt; do
+            printf '\n%s\n' "$file"
+            cat "$dir/$file"
+          done
+          ;;
+      esac
     done < "$stage/modules"
   } > "$stage/THIRD_PARTY_NOTICES"
   name=dtel-$version-$GOOS-$GOARCH

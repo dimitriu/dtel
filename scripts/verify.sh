@@ -30,6 +30,8 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 op
   mkdir "$dir"
   tar -xzf "$out/$name" -C "$dir"
   test -s "$dir/LICENSE" && test -s "$dir/THIRD_PARTY_NOTICES" || exit 1
+  grep -Fxq 'internal/snapref/LICENSE' "$dir/THIRD_PARTY_NOTICES"
+  grep -Fxq 'zstd/internal/xxhash/LICENSE.txt' "$dir/THIRD_PARTY_NOTICES"
   test -s "$dir/testdata/jq/JQ-REPORT.md"
   test -s "$dir/testdata/jq/JQ-REPORT-clickstack-catalogue.md"
   go version -m "$dir/dtel" > "$dir/build"
