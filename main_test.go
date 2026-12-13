@@ -525,7 +525,7 @@ func TestOTLPIdentifiers(t *testing.T) {
 	spanID := bytes.Repeat([]byte{0xcd}, 8)
 	good := &logs.LogRecord{TraceId: traceID, SpanId: spanID, TimeUnixNano: 1}
 	dir := c.capture(t, func(_, endpoint string) int {
-		for _, bad := range []*logs.LogRecord{{TraceId: traceID[:3]}, {SpanId: traceID}, {TraceId: make([]byte, 16)}, {SpanId: make([]byte, 8)}} {
+		for _, bad := range []*logs.LogRecord{{TraceId: traceID[:3]}, {SpanId: traceID}} {
 			if got := post(t, endpoint, "/v1/logs", protobuf, "", logRequest(t, good, bad)); got != 400 {
 				t.Fatal("invalid log ID", got)
 			}
@@ -533,7 +533,8 @@ func TestOTLPIdentifiers(t *testing.T) {
 		for _, bad := range []*trace.Span{
 			{TraceId: traceID}, {SpanId: spanID},
 			{TraceId: traceID, SpanId: spanID, ParentSpanId: spanID[:1]},
-			{TraceId: traceID, SpanId: spanID, ParentSpanId: make([]byte, 8)},
+			{TraceId: make([]byte, 16), SpanId: spanID},
+			{TraceId: traceID, SpanId: make([]byte, 8)},
 		} {
 			spans := &trace.TracesData{ResourceSpans: []*trace.ResourceSpans{{ScopeSpans: []*trace.ScopeSpans{{Spans: []*trace.Span{bad}}}}}}
 			body, err := proto.Marshal(spans)
@@ -551,6 +552,30 @@ func TestOTLPIdentifiers(t *testing.T) {
 	if r.out != "trace_id,span_id\n"+hex.EncodeToString(traceID)+","+hex.EncodeToString(spanID)+"\n" {
 		t.Fatal(r)
 	}
+}
+
+func TestOptionalZeroIDs(t *testing.T) {
+	c := newCLI(t)
+	const id = "abcdef0123456789abcdef0123456789"
+	logsJSON := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[
+		{"traceId":"` + id + `","spanId":"0000000000000000","timeUnixNano":"1"},
+		{"traceId":"00000000000000000000000000000000","timeUnixNano":"2"}]}]}]}`
+	traceID, err := hex.DecodeString(id)
+	must(t, err)
+	dir := c.capture(t, func(_, endpoint string) int {
+		body := logRequest(t, &logs.LogRecord{TraceId: traceID, SpanId: make([]byte, 8), TimeUnixNano: 1},
+			&logs.LogRecord{TraceId: make([]byte, 16), TimeUnixNano: 2})
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", body); got != 200 {
+			t.Fatal("optional IDs rejected a log batch", got)
+		}
+		return 0
+	})
+	for _, run := range []string{dir, c.write(logsJSON, "--format", "otlp-json")} {
+		c.want("", "ts,trace_id,span_id\n1,"+id+",\"\"\n2,\"\",\"\"\n", "csv", "--fields", "ts,trace_id,span_id", run)
+	}
+	spans := `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"` + id + `","spanId":"1234567890abcdef","parentSpanId":"0000000000000000"}]}]}]}`
+	dir = c.write(spans, "--format", "otlp-json")
+	c.want("", "parent_id\n\"\"\n", "csv", "--fields", "parent_id", dir)
 }
 
 func TestOversizedUpload(t *testing.T) {
@@ -1889,7 +1914,7 @@ func TestOTLPJSON(t *testing.T) {
 	const metric = `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"orders","gauge":{"dataPoints":[{"timeUnixNano":"16","asInt":"9007199254740993"}]}}]}]}]}`
 	c := newCLI(t)
 	c.env["DTEL_FORMAT"] = "otlp-json"
-	c.fails("invalid OTLP traceId", strings.Replace(trace, id, strings.Repeat("0", 32), 1), "write")
+	c.fails("span requires trace_id and span_id", strings.Replace(trace, id, strings.Repeat("0", 32), 1), "write")
 	c.fails("span requires trace_id and span_id", strings.Replace(trace, id, "", 1), "write")
 	snake := c.write(strings.Replace(trace, "resourceSpans", "resource_spans", 1))
 	c.want("", "name\ncharge\nrefund\n", "csv", "--fields", "name", snake)

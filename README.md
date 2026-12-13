@@ -98,8 +98,9 @@ messages including nested objects, 200,000 repeated scalar values and
 64 levels of nesting. Normalized rows can use up to 8 MiB each and
 16 MiB in total. The same limits apply to OTLP JSON imports.
 Record timestamps must fit signed 64-bit Unix nanoseconds. OTLP spans
-require a 16-byte trace ID and an 8-byte span ID. Optional IDs use
-the same sizes. IDs must be nonzero. A malformed record, including
+require a nonzero 16-byte trace ID and a nonzero 8-byte span ID.
+Optional IDs use the same sizes. dtel omits empty or all-zero optional
+IDs from searchable rows. A malformed record, including
 an invalid UTF-8 string or a metric without data, fails the whole batch.
 
 Searchable rows omit span events and links, trace state, log and span

@@ -81,10 +81,10 @@ func base(signal string, ts uint64, res row, scope *common.InstrumentationScope,
 }
 
 func (r row) ids(t, s []byte) {
-	if len(t) > 0 {
+	if validID(t, 16) {
 		r["trace_id"] = hex.EncodeToString(t)
 	}
-	if len(s) > 0 {
+	if validID(s, 8) {
 		r["span_id"] = hex.EncodeToString(s)
 	}
 }
@@ -138,12 +138,12 @@ func decode(path string, b []byte, unmarshal func([]byte, proto.Message) error, 
 			res := attrs(group.Resource.GetAttributes())
 			for _, scope := range group.ScopeSpans {
 				for _, s := range scope.Spans {
-					if len(s.TraceId) == 0 || len(s.SpanId) == 0 {
+					if !validID(s.TraceId, 16) || !validID(s.SpanId, 8) {
 						return errors.New("OTLP span requires trace_id and span_id")
 					}
 					r := base("span", s.EndTimeUnixNano, res, scope.Scope, s.Attributes)
 					r.ids(s.TraceId, s.SpanId)
-					if len(s.ParentSpanId) > 0 {
+					if validID(s.ParentSpanId, 8) {
 						r["parent_id"] = hex.EncodeToString(s.ParentSpanId)
 					}
 					r["name"] = s.Name
@@ -341,7 +341,8 @@ func (b *budget) repeated(kind protoreflect.Kind, data []byte) error {
 }
 
 // OTLP represents these fields as raw bytes in protobuf and hex in JSON.
-// An empty optional ID is treated as absent in both formats.
+// Enforce wire sizes here. Only the decoded record knows whether an
+// all-zero ID is missing optional context or an invalid required ID.
 func idSize(name string) int {
 	switch name {
 	case "trace_id", "traceId":
@@ -384,7 +385,7 @@ func (b *budget) check(data []byte, desc protoreflect.MessageDescriptor, depth i
 				return protowire.ParseError(k)
 			}
 			if field != nil && field.Kind() == protoreflect.BytesKind && len(value) != 0 {
-				if size := idSize(string(field.Name())); size != 0 && !validID(value, size) {
+				if size := idSize(string(field.Name())); size != 0 && len(value) != size {
 					return fmt.Errorf("invalid OTLP %s", field.Name())
 				}
 			}

@@ -118,7 +118,7 @@ func (b *budget) readJSON(d *json.Decoder, field string, depth int) (any, error)
 		}
 		s, _ := token.(string)
 		id, err := hex.DecodeString(s)
-		if err != nil || !validID(id, size) {
+		if err != nil || len(id) != size {
 			return nil, fmt.Errorf("invalid OTLP %s", field)
 		}
 		return id, nil
