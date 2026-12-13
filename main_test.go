@@ -1024,6 +1024,32 @@ func TestLiveSnapshot(t *testing.T) {
 	}
 }
 
+func TestWriteLiveRun(t *testing.T) {
+	c := newCLI(t)
+	dest := t.TempDir()
+	path := filepath.Join(t.TempDir(), "copy.json")
+	source := c.capture(t, func(dir, endpoint string) int {
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(1)); got != 200 {
+			t.Fatal(got)
+		}
+		r := c.check(2, "", "write", "--store", dest, "--report-file", path, dir)
+		copyDir := runPath(t, r)
+		var saved report
+		must(t, json.Unmarshal(readFile(t, filepath.Dir(path), "copy.json"), &saved))
+		if saved.Capture != "incomplete" || saved.Logs != 1 || saved.Directory != copyDir || !strings.Contains(r.diag, "still running") {
+			t.Fatalf("live copy: %+v, %s", saved, r.diag)
+		}
+		readFile(t, copyDir, "incomplete")
+		c.fails("directory is not finalized", "", "stats", copyDir)
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(2)); got != 200 {
+			t.Fatal(got)
+		}
+		return 0
+	})
+	complete := c.write("", "--store", dest, source)
+	c.want("", "ts\n1\n2\n", "csv", "--fields", "ts", complete)
+}
+
 func TestAbandonedWriter(t *testing.T) {
 	c := newCLI(t)
 	cmd := c.follower(10*time.Second, "write")

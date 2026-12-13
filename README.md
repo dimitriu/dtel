@@ -55,8 +55,10 @@ that interrupts dtel's own work returns 128 plus the signal number
 A search with no matches returns 0. A live run returns its published
 rows so far and stats reports "running". A failed or abandoned capture
 can still yield rows, but stats reports "incomplete" and dtel exits 2.
-A read error stops the scan. Use --signal to read intact signals
-separately. Check pipeline status in CI.
+When write reads a live run directory, it keeps the published rows,
+marks the copy incomplete and exits 2. Wait for the source to finish
+before copying it. A read error stops the scan. Use --signal to read
+intact signals separately. Check pipeline status in CI.
 
 
 What gets captured

@@ -172,7 +172,10 @@ func write(ctx context.Context, o *options, paths []string, in io.Reader) error 
 		return err
 	}
 	r := newReport(dir)
-	_, err = o.scan(ctx, paths, in, w.Append)
+	running, err := o.scan(ctx, paths, in, w.Append)
+	if running {
+		err = errors.Join(err, telemetry.ErrRunning)
+	}
 	return r.finish(r.seal(w, err), o.reportFile)
 }
 
