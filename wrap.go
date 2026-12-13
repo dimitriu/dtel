@@ -41,7 +41,7 @@ func (o *options) childEnv(endpoint, dir, id string) []string {
 				suffix = strings.TrimPrefix(suffix, prefix)
 			}
 			switch suffix {
-			case "ENDPOINT", "PROTOCOL", "HEADERS", "CERTIFICATE", "CLIENT_KEY", "CLIENT_CERTIFICATE", "INSECURE":
+			case "ENDPOINT", "PROTOCOL", "COMPRESSION", "HEADERS", "CERTIFICATE", "CLIENT_KEY", "CLIENT_CERTIFICATE", "INSECURE":
 				continue
 			}
 		}
@@ -168,7 +168,9 @@ func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals 
 	s.recordPendingSignal()
 	hookErr = errors.Join(hookErr, s.waitHook(concurrent))
 	r.HookFailed = hookErr != nil
-	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr, s.close())
+	supervisionErr := s.close()
+	r.SupervisionFailed = supervisionErr != nil
+	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr, supervisionErr)
 	o.diag.Printf("exit=%s elapsed=%s logs=%d spans=%d metrics=%d rejected=%d",
 		status, elapsed.Round(time.Millisecond), r.Logs, r.Spans, r.Metrics, r.Rejected)
 	if childErr != nil {

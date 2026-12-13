@@ -64,9 +64,9 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	path := req.URL.Path
 	signal := slices.Contains(routes, path)
-	// Health checks on unrelated paths are not export attempts.
+	// An empty health probe can also target an export path.
 	probe := (req.Method == "GET" || req.Method == "HEAD" || req.Method == "OPTIONS") &&
-		!signal && media != "application/x-protobuf" && req.ContentLength == 0
+		media != "application/x-protobuf" && req.ContentLength == 0
 	reject := func(status, code int, msg string) bool {
 		if !probe {
 			r.mu.Lock()
@@ -85,6 +85,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return err == nil
 	}
 	if req.Method != "POST" {
+		w.Header().Set("Allow", "POST")
 		reject(405, 3, "POST required")
 		return
 	}

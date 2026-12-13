@@ -32,7 +32,9 @@ Usage
 
 Commands
   -- PROGRAM [ARG ...]  Run PROGRAM with its arguments and capture OTLP.
-                        Paths starting with /, ./ or ../ can omit --.
+                        Without --, a path starting with /, ./ or ../ or a
+                        program name followed by arguments also runs a
+                        program. Built-in commands take precedence.
   PATTERN               Search NDJSON lines with a Go regular expression.
                         Omit the pattern to select by filters or inputs.
   mark                  Record a named boundary inside the current run.

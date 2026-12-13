@@ -84,19 +84,19 @@ func archives(ctx context.Context, store string, reportsOnly bool) ([]string, er
 		// the archive and its signal files.
 		var found bool
 		if reportsOnly {
-			info, err := os.Lstat(filepath.Join(path, "report.json"))
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			found = info.Mode().IsRegular()
+			var info os.FileInfo
+			info, err = os.Lstat(filepath.Join(path, "report.json"))
+			found = err == nil && info.Mode().IsRegular()
 		} else {
 			found, err = telemetry.IsRun(path)
-			if err != nil {
-				return nil, err
-			}
+		}
+		// Skip unrelated private subdirectories during discovery. Never
+		// suppress a permission error for a run ID or an explicit input.
+		if errors.Is(err, os.ErrNotExist) || (errors.Is(err, os.ErrPermission) && !validRunID(name)) {
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		if found {
 			paths = append(paths, path)

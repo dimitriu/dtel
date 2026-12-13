@@ -29,39 +29,61 @@ type Record struct {
 	Raw                      []byte
 	Signal, Service, TraceID string
 	Time                     int64 // Unix nanoseconds
+	SpanStatus               string
+	fields                   map[string]json.RawMessage
 }
 
-// Parse reads the envelope, leaving signal-specific data in Raw.
+// Parse reads exact top-level names, just like CSV and downstream JSON tools.
+// A struct decoder would treat "SIGNAL" as another spelling of "signal".
 func Parse(line []byte) (Record, error) {
-	var h struct {
-		V                   int
-		Signal, Service, Ts string
-		LegacySignal        string `json:"sig"`
-		LegacyService       string `json:"svc"`
-		Trace               string `json:"trace_id"`
-		Res, Attr           *struct{}
-	}
 	if len(line) > MaxRowBytes || bytes.ContainsAny(line, "\r\n") || !utf8.Valid(line) {
 		return Record{}, errors.New("expected a single UTF-8 line of at most 8 MiB")
 	}
-	if err := json.Unmarshal(line, &h); err != nil {
+	fields := make(map[string]json.RawMessage, 12)
+	if err := json.Unmarshal(line, &fields); err != nil {
 		return Record{}, err
 	}
+	var err error
+	text := func(key string) string {
+		b := fields[key]
+		if err != nil || len(b) == 0 || string(b) == "null" {
+			return ""
+		}
+		if b[0] != '"' {
+			err = fmt.Errorf("expected a string for %s", key)
+			return ""
+		}
+		if bytes.IndexByte(b, '\\') < 0 {
+			return string(b[1 : len(b)-1])
+		}
+		var value string
+		err = json.Unmarshal(b, &value)
+		return value
+	}
+	r := Record{Raw: line, fields: fields, Signal: text("signal"), Service: text("service"), TraceID: text("trace_id")}
 	// Read older v1 archives without rewriting the original NDJSON.
-	if h.Signal == "" {
-		h.Signal = h.LegacySignal
+	if fields["signal"] == nil {
+		r.Signal = text("sig")
 	}
-	if h.Service == "" {
-		h.Service = h.LegacyService
+	if fields["service"] == nil {
+		r.Service = text("svc")
 	}
-	if h.V != 1 || !slices.Contains(signals, h.Signal) || h.Res == nil || h.Attr == nil {
+	if b := fields["status"]; r.Signal == "span" && len(b) > 0 && b[0] == '"' {
+		r.SpanStatus = text("status")
+	}
+	stamp := text("ts")
+	if err != nil {
+		return Record{}, err
+	}
+	if string(fields["v"]) != "1" || !slices.Contains(signals, r.Signal) ||
+		!bytes.HasPrefix(fields["res"], []byte("{")) || !bytes.HasPrefix(fields["attr"], []byte("{")) {
 		return Record{}, errors.New("expected v=1, signal=log|span|metric and res and attr objects")
 	}
-	ts, err := strconv.ParseInt(h.Ts, 10, 64)
-	if err != nil {
-		return Record{}, fmt.Errorf("ts: %w", err)
+	r.Time, err = strconv.ParseInt(stamp, 10, 64)
+	if err != nil || strconv.FormatInt(r.Time, 10) != stamp {
+		return Record{}, errors.New("ts: expected decimal Unix nanoseconds")
 	}
-	return Record{Raw: line, Signal: h.Signal, Service: h.Service, TraceID: h.Trace, Time: ts}, nil
+	return r, nil
 }
 
 // Query combines all supplied filters. Bounds are Unix nanoseconds.

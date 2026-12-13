@@ -29,9 +29,11 @@ func (c *CSV) Append(r Record) error {
 	if c.err != nil {
 		return c.err
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(r.Raw, &obj); err != nil {
-		return err
+	obj := r.fields
+	if obj == nil {
+		if err := json.Unmarshal(r.Raw, &obj); err != nil {
+			return err
+		}
 	}
 	for i, key := range c.fields {
 		// Project the parsed names consistently across old and new archives.

@@ -14,21 +14,22 @@ import (
 )
 
 type report struct {
-	OTLPDigest string    `json:"otlp_sha256,omitempty"`
-	HookFailed bool      `json:"hook_failed,omitempty"`
-	Version    int       `json:"version"`
-	ID         string    `json:"id"`
-	Parent     string    `json:"parent_id,omitempty"`
-	Directory  string    `json:"directory"`
-	Started    time.Time `json:"started"`
-	Finished   time.Time `json:"finished"`
-	Duration   int64     `json:"duration_ms"`
-	Exit       *int      `json:"exit_code"`
-	Capture    string    `json:"capture"`
-	Logs       int       `json:"logs"`
-	Spans      int       `json:"spans"`
-	Metrics    int       `json:"metrics"`
-	Rejected   int       `json:"rejected_requests"`
+	SupervisionFailed bool      `json:"supervision_failed,omitempty"`
+	OTLPDigest        string    `json:"otlp_sha256,omitempty"`
+	HookFailed        bool      `json:"hook_failed,omitempty"`
+	Version           int       `json:"version"`
+	ID                string    `json:"id"`
+	Parent            string    `json:"parent_id,omitempty"`
+	Directory         string    `json:"directory"`
+	Started           time.Time `json:"started"`
+	Finished          time.Time `json:"finished"`
+	Duration          int64     `json:"duration_ms"`
+	Exit              *int      `json:"exit_code"`
+	Capture           string    `json:"capture"`
+	Logs              int       `json:"logs"`
+	Spans             int       `json:"spans"`
+	Metrics           int       `json:"metrics"`
+	Rejected          int       `json:"rejected_requests"`
 }
 
 func newReport(dir string) report {

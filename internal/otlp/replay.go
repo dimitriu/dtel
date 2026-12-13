@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -40,22 +41,32 @@ func preserve(w io.Writer, path string, body []byte) error {
 	return err
 }
 
+// RFC 9110 field names are tokens. Only horizontal tabs are allowed
+// among the ASCII control characters in a field value.
+var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
 // Replay stops at the first uncertain result. Retrying a partially delivered
 // run can duplicate data. Redirects must never carry credentials elsewhere.
 func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || strings.ContainsAny(endpoint, "?#") {
 		return errors.New("expected an HTTP(S) collector base URL without credentials or query")
 	}
 	h := make(http.Header)
 	if headers != "" {
-		for _, pair := range strings.Split(headers, ",") {
+		for pair := range strings.SplitSeq(strings.TrimSuffix(strings.TrimSpace(headers), ","), ",") {
 			key, value, ok := strings.Cut(pair, "=")
 			v, err := url.PathUnescape(value)
-			if !ok || err != nil || strings.TrimSpace(key) == "" || strings.ContainsAny(v, "\r\n") {
+			key = strings.TrimSpace(key)
+			if !ok || err != nil || !headerName.MatchString(key) || strings.IndexFunc(v, func(r rune) bool {
+				return r < ' ' && r != '\t' || r == 127
+			}) >= 0 {
 				return errors.New("invalid OTLP headers")
 			}
-			h.Set(strings.TrimSpace(key), v)
+			if strings.EqualFold(key, "Content-Encoding") && !strings.EqualFold(v, "identity") {
+				return errors.New("submit sends uncompressed OTLP, remove Content-Encoding")
+			}
+			h.Set(key, v)
 		}
 	}
 	h.Set("Content-Type", "application/x-protobuf")

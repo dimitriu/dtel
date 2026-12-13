@@ -444,9 +444,10 @@ func decodeBatch(path string, b []byte, unmarshal func([]byte, proto.Message) er
 		}
 		service, _ := r["service"].(string)
 		traceID, _ := r["trace_id"].(string)
+		status, _ := r["status"].(string)
 		records = append(records, telemetry.Record{
 			Raw:    bytes.Clone(buf.Bytes()[:buf.Len()-1]),
-			Signal: r["signal"].(string), Time: ts, Service: service, TraceID: traceID,
+			Signal: r["signal"].(string), Time: ts, Service: service, TraceID: traceID, SpanStatus: status,
 		})
 		return nil
 	})

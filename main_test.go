@@ -49,6 +49,17 @@ const span = `{"v":1,"ts":"1704067200000000002","signal":"span","service":"auth"
 // so os.Exit, signals and process-wide environment changes stay isolated.
 func TestMain(m *testing.M) {
 	if os.Getenv("DTEL_TEST_ROLE") == "cli" || os.Args[0] == watcherName {
+		// OpenBSD sh resets a trapped SIGINT on exec. Set both dispositions
+		// in this child and re-exec so dtel really inherits them at startup.
+		if os.Getenv("DTEL_TEST_IGNORE_SIGNALS") == "1" {
+			if err := os.Unsetenv("DTEL_TEST_IGNORE_SIGNALS"); err != nil {
+				panic(err)
+			}
+			signal.Ignore(syscall.SIGHUP, os.Interrupt)
+			if err := syscall.Exec(os.Args[0], os.Args, os.Environ()); err != nil {
+				panic(err)
+			}
+		}
 		if err := os.Unsetenv("DTEL_TEST_ROLE"); err != nil {
 			panic(err)
 		}
@@ -80,6 +91,9 @@ func TestMain(m *testing.M) {
 			}
 		}
 		main()
+		if os.Args[0] == watcherName && os.Getenv("DTEL_TEST_WATCHER_FAILURE") == "1" {
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -215,6 +229,8 @@ func TestReadme(t *testing.T) {
 			c.env["DTEL_TEST_EXIT"] = strconv.Itoa(code)
 			c.env["OTEL_EXPORTER_OTLP_HEADERS"] = "secret"
 			c.env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = "https://example.invalid"
+			c.env["OTEL_EXPORTER_OTLP_COMPRESSION"] = "zstd"
+			c.env["OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"] = "zstd"
 			c.env["OTEL_EXPORTER_OTLP_METRICS_HEADERS"] = "secret"
 			c.env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] = "grpc"
 			r := c.check(code, "", "--", os.Args[0], "-test.run=^TestProducer$")
@@ -263,7 +279,8 @@ func produce(t *testing.T) {
 		os.Getenv("DTEL_ID") != filepath.Base(os.Getenv("DTEL_DIR")) {
 		t.Fatal("missing execution context")
 	}
-	for _, key := range []string{"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"} {
+	for _, key := range []string{"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_COMPRESSION", "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"} {
 		if _, ok := os.LookupEnv(key); ok {
 			t.Fatalf("inherited %s", key)
 		}
@@ -711,11 +728,17 @@ func logRequest(t *testing.T, records ...*logs.LogRecord) []byte {
 func TestReceiverLimits(t *testing.T) {
 	c := newCLI(t)
 	dir := c.capture(t, func(_, endpoint string) int {
-		resp, err := http.Get(endpoint + "/")
-		must(t, err)
-		must(t, resp.Body.Close())
-		if resp.StatusCode != 405 {
-			t.Fatal(resp.Status)
+		for _, path := range []string{"/", "/v1/logs", "/v1/traces", "/v1/metrics"} {
+			for _, method := range []string{"GET", "HEAD", "OPTIONS"} {
+				req, err := http.NewRequestWithContext(t.Context(), method, endpoint+path, nil)
+				must(t, err)
+				resp, err := http.DefaultClient.Do(req)
+				must(t, err)
+				must(t, resp.Body.Close())
+				if resp.StatusCode != 405 || resp.Header.Get("Allow") != "POST" {
+					t.Fatal(method, path, resp.Status, resp.Header)
+				}
+			}
 		}
 		for _, enc := range []string{"GZIP", "x-gzip"} {
 			if got := post(t, endpoint, "/v1/logs", protobuf, enc, compressed(t, observed(3))); got != 200 {
@@ -1106,12 +1129,24 @@ func TestIndependentWrappers(t *testing.T) {
 	}
 }
 
+func TestChildEnvironment(t *testing.T) {
+	c := newCLI(t)
+	for _, key := range []string{"DTEL_H", "DTEL_HELP", "DTEL_VERSION", "DTEL_F"} {
+		c.env[key] = "keep"
+	}
+	c.want("", "keep:keep:keep:keep\n", "--", "sh", "-c", `echo "$DTEL_H:$DTEL_HELP:$DTEL_VERSION:$DTEL_F"`)
+}
+
 func TestProgramArguments(t *testing.T) {
 	c := newCLI(t)
-	c.want("", "--help --debug\n", "/bin/echo", "--help", "--debug")
+	echo, err := exec.LookPath("echo")
+	must(t, err)
+	c.want("", "--help --debug\n", echo, "--help", "--debug")
 	c.want("", "a b\n", "echo", "a", "b")
 	c.want("", "", "--", "true")
-	c.want("", "", "/usr/bin/true")
+	path, err := exec.LookPath("true")
+	must(t, err)
+	c.want("", "", path)
 	c.check(143, "", "--", "/bin/sh", "-c", "kill -TERM $$")
 	c.fails("missing", "", "--", filepath.Join(t.TempDir(), "missing"))
 }
@@ -1282,6 +1317,9 @@ func TestScan(t *testing.T) {
 		strings.Replace(row, `"attr"`, `"ignored"`, 1),
 		strings.Replace(row, `"1704067200000000001"`, "1", 1),
 		strings.Replace(row, "1704067200000000001", "overflow", 1),
+		strings.Replace(row, "1704067200000000001", "007", 1),
+		strings.Replace(row, "1704067200000000001", "+7", 1),
+		strings.Replace(row, "signal", "SIGNAL", 1),
 		strings.Replace(row, "pay", "\xff", 1),
 	} {
 		if got := c.check(2, bad, "slice", "-"); got.out != "" || !strings.Contains(got.diag, "line 1") {
@@ -1294,6 +1332,8 @@ func TestScan(t *testing.T) {
 	if got := c.check(2, row+"\ninvalid", "slice", "-"); got.out != row+"\n" || !strings.Contains(got.diag, "line 2") {
 		t.Fatal(got)
 	}
+	shadow := strings.Replace(row, `"signal":"log"`, `"signal":"log","SIGNAL":"span","SERVICE":"other"`, 1)
+	c.want(shadow, "signal,service\nlog,pay\n", "csv", "--fields", "signal,service", "--signal", "log", "-")
 	c.want(row, "", "slice", "--trace", strings.Repeat("b", 32), "-")
 	c.want(row, "", "slice", "--from", timestamp(1), "--to", timestamp(1), "-")
 	c.fails("from exceeds to", row, "slice", "--from", timestamp(2), "--to", timestamp(1), "-")
@@ -1393,6 +1433,8 @@ func TestArchive(t *testing.T) {
 		if string(out) != all {
 			t.Fatal("independent decoder disagrees")
 		}
+	} else {
+		t.Log("skipping independent archive check, zstd unavailable")
 	}
 	checkWindow := func() {
 		t.Helper()
@@ -1499,6 +1541,24 @@ func TestMissingInput(t *testing.T) {
 	if r := c.check(2, "", "report", missing); strings.Contains(r.diag, "stats") || !strings.Contains(r.diag, missing) {
 		t.Fatal(r)
 	}
+}
+
+func TestPrivateStoreDirectories(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	c := newCLI(t)
+	dir := c.write(row)
+	private := filepath.Join(c.env["DTEL_STORE"], "private")
+	must(t, os.Mkdir(private, 0000))
+	t.Cleanup(func() { must(t, os.Chmod(private, 0700)) })
+	c.want("", row+"\n", "pay")
+	c.check(0, "", "report")
+	c.fails("permission denied", "", "slice", private)
+	must(t, os.Chmod(dir, 0000))
+	t.Cleanup(func() { must(t, os.Chmod(dir, 0700)) })
+	c.fails("permission denied", "", "pay")
+	c.fails("permission denied", "", "report")
 }
 
 func TestInputs(t *testing.T) {
@@ -1645,6 +1705,8 @@ func TestCSV(t *testing.T) {
 	delete(c.env, "DTEL_STORE")
 	c.want(row, "nil,missing,body\n\"\",\"\",\"a,\"\"b\"\"\nc\"\n", "csv", "--fields", "nil,missing,body", "-")
 	c.want(row, "missing\n\"\"\n", "csv", "--fields", "missing", "-")
+	raw := `{"v":1,"ts":"1","signal":"log","res":{},"attr":{},"a":"=1+1","b":"+1","c":-1,"d":"@sum","e":"a\u0000b"}`
+	c.want(raw, "a,b,c,d,e\n=1+1,+1,-1,@sum,a\x00b\n", "csv", "--fields", "a,b,c,d,e", "-")
 	text := c.check(0, row+"\n"+span, "csv", "--fields", "service,body,id,attr,nil,missing").out
 	records, err := csv.NewReader(strings.NewReader(text)).ReadAll()
 	must(t, err)
@@ -1711,6 +1773,10 @@ func TestOTLPJSON(t *testing.T) {
 	const metric = `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"orders","gauge":{"dataPoints":[{"timeUnixNano":"16","asInt":"9007199254740993"}]}}]}]}]}`
 	c := newCLI(t)
 	c.env["DTEL_FORMAT"] = "otlp-json"
+	snake := c.write(strings.Replace(trace, "resourceSpans", "resource_spans", 1))
+	c.want("", "name\ncharge\nrefund\n", "csv", "--fields", "name", snake)
+	c.fails("duplicate OTLP JSON field", `{"resourceLogs":[],"resourceLogs":[]}`, "write")
+	c.fails("single OTLP signal array", `{"resourceLogs":[],"resource_logs":[]}`, "write")
 	dir := c.write(trace, "--limit", "1")
 	c.want("", "name,span_id,trace_id,duration_ns\ncharge,1234567890abcdef,"+id+",5\n", "csv", "--fields", "name,span_id,trace_id,duration_ns", dir)
 	path := filepath.Join(t.TempDir(), "metrics.json")
@@ -1726,6 +1792,22 @@ func TestOTLPJSON(t *testing.T) {
 		}
 	}
 	c.fails("expected --format", "", "write", "--format", "invalid")
+}
+
+func TestWatcherFailure(t *testing.T) {
+	c := newCLI(t)
+	c.env["DTEL_TEST_WATCHER_FAILURE"] = "1"
+	path := filepath.Join(t.TempDir(), "job.json")
+	r := c.check(2, "", "--report-file", path, "--", "true")
+	if !strings.Contains(r.diag, "process supervision") {
+		t.Fatal(r)
+	}
+	saved, err := os.ReadFile(path)
+	must(t, err)
+	if !bytes.Contains(saved, []byte(`"supervision_failed":true`)) || !bytes.Contains(saved, []byte(`"exit_code":0`)) {
+		t.Fatal(string(saved))
+	}
+	c.want("", string(saved), "report", runPath(t, r))
 }
 
 func TestReports(t *testing.T) {
@@ -1936,15 +2018,11 @@ while [ "$i" -lt 80 ]; do sleep 0.05; i=$((i+1)); done`
 
 // Start the real wrapper in a new session and wait for its workload to
 // announce readiness before sending a signal.
-func (c cli) ready(t *testing.T, program string, ignoreSignals bool) (*exec.Cmd, string, string) {
+func (c cli) ready(t *testing.T, program string) (*exec.Cmd, string, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
 	cmd := c.command(ctx, "--", "/bin/sh", "-c", program)
-	if ignoreSignals {
-		cmd.Args = append([]string{"/bin/sh", "-c", `trap '' HUP INT; exec "$@"`, "sh"}, cmd.Args...)
-		cmd.Path = "/bin/sh"
-	}
 	out, err := cmd.StdoutPipe()
 	must(t, err)
 	cmd.Stderr = new(bytes.Buffer)
@@ -1952,7 +2030,7 @@ func (c cli) ready(t *testing.T, program string, ignoreSignals bool) (*exec.Cmd,
 	scan := bufio.NewScanner(out)
 	if !scan.Scan() {
 		err := cmd.Wait()
-		t.Fatalf("no readiness message: %v: %v", err, scan.Err())
+		t.Fatalf("no readiness message: %v: %v: %s", err, scan.Err(), cmd.Stderr)
 	}
 	dir, endpoint, ok := strings.Cut(scan.Text(), " ")
 	if !ok || !strings.HasPrefix(endpoint, "http://") || filepath.Dir(dir) != c.env["DTEL_STORE"] {
@@ -1968,8 +2046,8 @@ func TestGroupShutdown(t *testing.T) {
 	cmd, dir, _ := c.ready(t, `(
 		trap 'sleep 0.15; echo done > "$DTEL_DIR/cleanup"; exit 0' TERM
 		`+readyLine+`
-		sleep 0.3
-	) & wait`, false)
+		while :; do sleep 0.1; done
+	) & wait`)
 	must(t, cmd.Process.Signal(syscall.SIGTERM))
 	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 143 {
 		t.Fatal(err)
@@ -1984,7 +2062,7 @@ func TestForcedShutdown(t *testing.T) {
 		t.Run(fmt.Sprint("second=", force), func(t *testing.T) {
 			t.Parallel()
 			c := newCLI(t)
-			cmd, dir, _ := c.ready(t, `trap 'trap "" TERM; : > "$DTEL_DIR/stopping"' TERM; `+readyLine+`; while :; do sleep 0.02; done`, false)
+			cmd, dir, _ := c.ready(t, `trap 'trap "" TERM; : > "$DTEL_DIR/stopping"' TERM; `+readyLine+`; while :; do sleep 0.02; done`)
 			start := time.Now()
 			must(t, cmd.Process.Signal(syscall.SIGTERM))
 			if force {
@@ -2008,7 +2086,8 @@ func TestForcedShutdown(t *testing.T) {
 
 func TestIgnoredSignals(t *testing.T) {
 	c := newCLI(t)
-	cmd, dir, _ := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/finish" ]; do sleep 0.02; done`, true)
+	c.env["DTEL_TEST_IGNORE_SIGNALS"] = "1"
+	cmd, dir, _ := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/finish" ]; do sleep 0.02; done`)
 	must(t, cmd.Process.Signal(syscall.SIGHUP))
 	must(t, cmd.Process.Signal(os.Interrupt))
 	must(t, os.WriteFile(filepath.Join(dir, "finish"), nil, 0600))
@@ -2018,7 +2097,7 @@ func TestIgnoredSignals(t *testing.T) {
 func TestDrainTimeout(t *testing.T) {
 	t.Parallel()
 	c := newCLI(t)
-	cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`, false)
+	cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`)
 	pendingExport(t, endpoint)
 	start := time.Now()
 	must(t, os.WriteFile(filepath.Join(dir, "exit"), nil, 0600))
@@ -2044,7 +2123,7 @@ sleep 0.1
 echo done > "$DTEL_DIR/finished"
 `), 0700))
 			}
-			cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`, false)
+			cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`)
 			// Hold a real export open until the listening socket has closed.
 			addr := strings.TrimPrefix(endpoint, "http://")
 			finish := pendingExport(t, endpoint)
@@ -2135,7 +2214,9 @@ func TestRedirectedTerminal(t *testing.T) {
 	}
 	c := newCLI(t)
 	c.env["TEST_EXE"] = os.Args[0]
-	const run = `exec "$TEST_EXE" -- /bin/sh -c "$PROGRAM" </dev/null`
+	c.env["TTY_READY"] = filepath.Join(t.TempDir(), "ready")
+	const invoke = `"$TEST_EXE" -- /bin/sh -c "$PROGRAM" </dev/null`
+	const run = "exec " + invoke
 	hooks := t.TempDir()
 	c.env["DTEL_HOOKS"] = hooks
 	must(t, os.WriteFile(filepath.Join(hooks, "after-exit"), []byte(`#!/bin/sh
@@ -2150,7 +2231,7 @@ echo hook-finished
 		program, want string
 		code          int
 	}{
-		{`read -r word < /dev/tty && echo "tty=$word"`, "tty=hello", 0},
+		{`: > "$TTY_READY"; read -r word < /dev/tty && echo "tty=$word"`, "tty=hello", 0},
 		{`trap 'echo caught; exit 0' INT; kill -INT "$PPID"; while :; do sleep 0.02; done`, "caught", 130},
 		{`trap 'echo caught-group; sleep 0.15; exit 0' INT; kill -INT 0`, "caught-group", 130},
 		{`trap 'echo caught-quit; exit 0' QUIT; kill -QUIT "$PPID"; while :; do sleep 0.02; done`, "caught-quit", 131},
@@ -2162,11 +2243,19 @@ echo hook-finished
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		cmd := c.command(ctx)
 		cmd.Path = script
+		var status string
 		switch runtime.GOOS {
-		case "darwin":
+		case "darwin", "freebsd":
 			cmd.Args = []string{script, "-q", "/dev/null", "/bin/sh", "-c", run}
-		case "linux":
+		case "linux", "netbsd":
 			cmd.Args = []string{script, "-qec", run, "/dev/null"}
+		case "openbsd":
+			// script(1) maps any failure to 1. Save dtel's status in the
+			// shell, which must also survive the group interrupt case.
+			status = filepath.Join(t.TempDir(), "exit")
+			cmd.Env = append(cmd.Env, "TEST_STATUS="+status)
+			// With a pipe as stdin, OpenBSD script starts the PTY at 0 baud.
+			cmd.Args = []string{script, "-c", `stty 9600 sane min 1 time 0 || exit 1; trap : INT; ` + invoke + `; echo $? > "$TEST_STATUS"`, "/dev/null"}
 		default:
 			cancel()
 			t.Skip("unsupported script syntax")
@@ -2177,12 +2266,31 @@ echo hook-finished
 		input, err := cmd.StdinPipe()
 		must(t, err)
 		startCLI(t, cmd)
-		_, err = io.WriteString(input, "hello\n")
-		must(t, err)
+		if tc.want == "tty=hello" {
+			// script may flush input while initializing the terminal.
+			for {
+				if _, err := os.Stat(c.env["TTY_READY"]); err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			_, err = io.WriteString(input, "hello\n")
+			must(t, err)
+		}
 		err = cmd.Wait()
 		cancel()
-		if cmd.ProcessState.ExitCode() != tc.code || strings.Count(out.String(), tc.want) != 1 || !strings.Contains(out.String(), "hook-finished") {
-			t.Fatalf("terminal %q: %v: %s", tc.program, err, &out)
+		code := cmd.ProcessState.ExitCode()
+		if status != "" && err == nil {
+			data, readErr := os.ReadFile(status)
+			must(t, readErr)
+			code, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			must(t, err)
+		}
+		if code != tc.code || strings.Count(out.String(), tc.want) != 1 || !strings.Contains(out.String(), "hook-finished") {
+			t.Fatalf("terminal %q: exit %d, want %d: %v: %s", tc.program, code, tc.code, err, &out)
 		}
 	}
 }
@@ -2349,6 +2457,10 @@ func TestStats(t *testing.T) {
 	const want = `{"state":"complete","logs":0,"spans":1,"metrics":0,"span_errors":0,"first_ts":"1704067200000000002","last_ts":"1704067200000000002"}` + "\n"
 	c.want("", want, "stats", "--service", "auth", dir)
 	c.want(span, want, "stats", "-")
+	for _, field := range []string{`"status":42`, `"status":{"code":2}`, `"STATUS":"ERROR"`} {
+		c.want(strings.Replace(span, "{", "{"+field+",", 1), want, "stats", "-")
+	}
+	c.want(strings.Replace(span, "{", `{"status":"ERR\u004fR",`, 1), strings.Replace(want, `"span_errors":0`, `"span_errors":1`, 1), "stats", "-")
 }
 
 func TestFollowIdle(t *testing.T) {
@@ -2678,6 +2790,16 @@ func TestSubmit(t *testing.T) {
 	c.env["DTEL_ENDPOINT"] = server.URL
 	c.fails("collector base URL", "", "submit", dir)
 	c.env["DTEL_SUBMIT_ENDPOINT"] = server.URL
+	for _, suffix := range []string{"/?", "/#", "?key=secret", "#fragment"} {
+		c.fails("collector base URL", "", "submit", "--endpoint", server.URL+suffix, dir)
+	}
+	for _, h := range []string{"bad name=private", "x=%00", "x=private%0a", "missing", "content-encoding=gzip"} {
+		c.env["OTEL_EXPORTER_OTLP_HEADERS"] = h
+		if got := c.check(2, "", "submit", dir); strings.Contains(got.diag, "private") || strings.Contains(got.diag, "batch 1") {
+			t.Fatal(got)
+		}
+	}
+	c.env["OTEL_EXPORTER_OTLP_HEADERS"] = "authorization=Bearer%20private,"
 	c.want("", "", "submit", dir)
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close()

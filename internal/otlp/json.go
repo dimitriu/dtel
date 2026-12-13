@@ -33,7 +33,11 @@ func ReadJSON(r io.Reader) ([]telemetry.Record, error) {
 		return nil, errors.New("expected one OTLP request per input")
 	}
 	var path string
-	for field, route := range map[string]string{"resourceLogs": "/v1/logs", "resourceSpans": "/v1/traces", "resourceMetrics": "/v1/metrics"} {
+	for field, route := range map[string]string{
+		"resourceLogs": "/v1/logs", "resource_logs": "/v1/logs",
+		"resourceSpans": "/v1/traces", "resource_spans": "/v1/traces",
+		"resourceMetrics": "/v1/metrics", "resource_metrics": "/v1/metrics",
+	} {
 		value, ok := packet[field]
 		if !ok {
 			continue
@@ -79,6 +83,9 @@ func (b *budget) readJSON(d *json.Decoder, field string, depth int) (any, error)
 				return nil, err
 			}
 			name := key.(string)
+			if _, exists := obj[name]; exists {
+				return nil, errors.New("duplicate OTLP JSON field")
+			}
 			v, err := b.readJSON(d, name, depth+1)
 			if err != nil {
 				return nil, err

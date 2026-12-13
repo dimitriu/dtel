@@ -35,11 +35,7 @@ func (s *summary) add(r telemetry.Record) error {
 	case "metric":
 		s.Metrics++
 	case "span":
-		var span struct{ Status string }
-		if err := json.Unmarshal(r.Raw, &span); err != nil {
-			return err
-		}
-		if span.Status == "ERROR" {
+		if r.SpanStatus == "ERROR" {
 			s.SpanErrors++
 		}
 		s.Spans++
