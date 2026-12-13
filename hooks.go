@@ -56,40 +56,47 @@ func (s *supervisor) startHook(name string, env []string) *hook {
 	return h
 }
 
-// Once the receiver is draining, let after-start finish against the
-// sealed run. A pending signal must not turn a successful hook into a failure.
 func (s *supervisor) waitHook(h *hook) error {
 	if h == nil {
 		return nil
 	}
-	signals := s.signals
-	if h.name == "after-start" {
-		signals = nil
-	}
-	var err, cause error
-	select {
-	case err = <-h.done:
-	case sig := <-signals:
-		s.interruption = interrupted(sig.(syscall.Signal))
-		cause = s.interruption
-	case <-time.After(s.hookTimeout):
-		cause = fmt.Errorf("timed out after %s", s.hookTimeout)
-	}
-	if cause != nil {
+	// A forwarded signal never extends the original hook deadline.
+	timeout := time.After(s.hookTimeout)
+	for {
+		var err, cause error
+		send := syscall.SIGKILL
 		select {
 		case err = <-h.done:
-		default:
-			if h.process != nil {
-				_ = syscall.Kill(-h.process.Pid, syscall.SIGKILL)
+		case sig := <-s.signals:
+			if s.interruption == nil {
+				s.interruption = interrupted(sig.(syscall.Signal))
+				// Give after-start a chance to clean up on the first
+				// signal during its final wait. A second forces a stop.
+				if h.name == "after-start" {
+					send = sig.(syscall.Signal)
+				}
 			}
-			err = <-h.done
-			if err != nil {
-				return fmt.Errorf("%s hook: %v", h.name, cause)
+			cause = s.interruption
+		case <-timeout:
+			cause = fmt.Errorf("timed out after %s", s.hookTimeout)
+		}
+		if cause != nil {
+			// A completed hook keeps its result even if a signal was ready.
+			select {
+			case err = <-h.done:
+			default:
+				_ = syscall.Kill(-h.process.Pid, send)
+				if send != syscall.SIGKILL {
+					continue
+				}
+				if <-h.done != nil {
+					err = cause
+				}
 			}
 		}
+		if err != nil {
+			return fmt.Errorf("%s hook: %v", h.name, err)
+		}
+		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("%s hook: %v", h.name, err)
-	}
-	return nil
 }

@@ -182,6 +182,7 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 		captureErr = errors.Join(captureErr, errors.New("program did not start"))
 	}
 	captureErr = r.seal(w, captureErr)
+	s.recordPendingSignal()
 	hookErr = errors.Join(hookErr, s.waitHook(concurrent))
 	r.HookFailed = hookErr != nil
 	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr, s.close())
@@ -193,16 +194,21 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 		return childErr
 	}
-	// Signals during drain, seal or report publication belong to dtel.
-	// Finish those steps even if no concurrent hook is running.
-	if s.interruption == nil {
-		select {
-		case sig := <-signals:
-			s.interruption = interrupted(sig.(syscall.Signal))
-		default:
-		}
-	}
+	s.recordPendingSignal()
 	return errors.Join(captureErr, s.interruption)
+}
+
+// A signal received during drain, seal or report publication belongs to
+// dtel. Leave a second signal queued so it can force a pending hook to stop.
+func (s *supervisor) recordPendingSignal() {
+	if s.interruption != nil {
+		return
+	}
+	select {
+	case sig := <-s.signals:
+		s.interruption = interrupted(sig.(syscall.Signal))
+	default:
+	}
 }
 
 func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {

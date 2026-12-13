@@ -26,6 +26,40 @@ these commands in psql from the directory containing records.csv.
     SELECT * FROM logs;
 
 
+# Import an OTLP JSON request
+
+To try dtel without an instrumented application, import a log into a
+temporary store. The search reads only that store.
+
+    sample=$(mktemp -d)
+    dtel --store "$sample" write --format otlp-json <<'EOF'
+    {
+      "resourceLogs": [{
+        "resource": {
+          "attributes": [
+            {"key": "service.name", "value": {"stringValue": "checkout"}}
+          ]
+        },
+        "scopeLogs": [{
+          "logRecords": [{
+            "timeUnixNano": "1797076800000000000",
+            "severityText": "ERROR",
+            "body": {"stringValue": "Payment timeout"}
+          }]
+        }]
+      }]
+    }
+    EOF
+
+    dtel --store "$sample" --service checkout 'Payment timeout' |
+      dtel csv --fields signal,service,body -
+
+The output includes the header and one matching record.
+
+    signal,service,body
+    log,checkout,Payment timeout
+
+
 # Testing
 
 From the repository root, use Go 1.26 or later. The race detector needs

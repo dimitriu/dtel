@@ -188,6 +188,7 @@ func TestReadme(t *testing.T) {
 			const timings = "service,name,duration_ns\ncheckout,charge,5\n"
 			spans := c.check(0, "", "--signal", "span").out
 			c.want(spans, timings, "csv", "--fields", "service,name,duration_ns", "-")
+			c.want("", timings, "csv", "--signal", "span", "--fields", "service,name,duration_ns", dir)
 			c.want("", timings, "--signal", "span", "csv", "--fields", "service,name,duration_ns")
 			c.want("", "signal,ts,service,body,status,duration_ns,val\nlog,12,checkout,hello,\"\",\"\",\"\"\nspan,15,checkout,\"\",ERROR,5,\"\"\nmetric,16,checkout,\"\",\"\",\"\",9007199254740993\nmetric,17,checkout,\"\",\"\",\"\",0.5\n",
 				"csv", "-f", dir, "--fields", "signal,ts,service,body,status,duration_ns,val")
@@ -840,8 +841,11 @@ func TestReadmeSearch(t *testing.T) {
 	c.want("", log+"\n"+saved+"\n", "-f", dir, "slice", "--limit", "10")
 	logs := c.check(0, "", "--signal", "log").out
 	c.want(logs, log+"\n", "-f", "-", "timeout")
+	matching := c.check(0, "", "--signal", "log", "timeout").out
+	c.want(matching, "ts,service,body\n1,checkout,timeout on /checkout\n",
+		"csv", "--fields", "ts,service,body", "-")
 	dest := t.TempDir()
-	c.write(c.check(0, "", "--signal", "log", "timeout").out, "--store", dest, "-")
+	c.write(matching, "--store", dest, "-")
 	c.want("", log+"\n", "--store", dest, "slice", "--limit", "5")
 }
 
@@ -1280,26 +1284,31 @@ func TestCSV(t *testing.T) {
 }
 
 func TestReadmeImport(t *testing.T) {
-	// Use the published example itself, without executing the README as a shell script.
-	doc, err := os.ReadFile("README.md")
+	// Read the example payload without executing shell commands from the recipe.
+	doc, err := os.ReadFile("scripts/README.md")
 	must(t, err)
-	_, rest, ok := strings.Cut(string(doc), "dtel write --format otlp-json <<'EOF'\n")
+	_, rest, ok := strings.Cut(string(doc), "write --format otlp-json <<'EOF'\n")
 	packet, _, end := strings.Cut(rest, "\n    EOF\n")
 	if !ok || !end {
-		t.Fatal("missing README OTLP example")
+		t.Fatal("missing OTLP JSON recipe")
 	}
 	c := newCLI(t)
-	dir := c.write(packet, "--format", "otlp-json")
-	if got := c.check(0, "", "--service", "checkout", "Payment timeout").out; !strings.Contains(got, "ERROR") {
-		t.Fatal(got)
+	store := t.TempDir()
+	dir := runPath(t, c.check(0, packet, "--store", store, "write", "--format", "otlp-json"))
+	rows := c.check(0, "", "--store", store, "--service", "checkout", "Payment timeout").out
+	if !strings.Contains(rows, "ERROR") {
+		t.Fatal(rows)
 	}
-	rows := c.check(0, "", "--service", "checkout").out
 	if !strings.Contains(rows, `"signal":"log"`) || !strings.Contains(rows, `"service":"checkout"`) ||
 		strings.Contains(rows, `"sig":`) || strings.Contains(rows, `"svc":`) {
 		t.Fatalf("unexpected OTLP field names: %s", rows)
 	}
 	c.want(rows, "signal,service,body\nlog,checkout,Payment timeout\n", "csv", "--fields", "signal,service,body", "-")
 	c.want("", rows, "-f", dir, "--signal", "log")
+	path := filepath.Join(t.TempDir(), "logs.json")
+	must(t, os.WriteFile(path, []byte(packet), 0600))
+	imported := c.write("", "--format", "otlp-json", path)
+	c.want("", rows, "slice", imported)
 }
 
 func TestStructuredLog(t *testing.T) {
@@ -1662,6 +1671,61 @@ echo done > "$DTEL_DIR/finished"
 			}
 			if hook {
 				readFile(t, dir, "finished")
+			}
+		})
+	}
+}
+
+func TestAfterStartSignals(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		force       bool
+		child, want int
+	}{
+		{"cleanup", false, 0, 143},
+		{"forced", true, 0, 143},
+		{"failed command", true, 7, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCLI(t)
+			hooks := t.TempDir()
+			c.env["FORCE"] = strconv.FormatBool(tc.force)
+			// Acknowledge the first signal before sending another. The
+			// stubborn hook ignores TERM after acknowledging it.
+			must(t, os.WriteFile(filepath.Join(hooks, "after-start"), []byte(`#!/bin/sh
+trap 'trap "" TERM; echo stopping; if [ "$FORCE" = false ]; then exit 0; fi' TERM
+while [ ! -f "$DTEL_DIR/manifest.json" ]; do sleep 0.02; done
+echo ready
+while :; do sleep 0.05; done
+`), 0700))
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			cmd := c.command(ctx, "--hooks", hooks, "--hook-timeout", "30s", "--", "/bin/sh", "-c", fmt.Sprint("exit ", tc.child))
+			stderr, err := cmd.StderrPipe()
+			must(t, err)
+			must(t, cmd.Start())
+			lines := bufio.NewScanner(stderr)
+			var stopping bool
+			for lines.Scan() {
+				switch lines.Text() {
+				case "ready":
+					must(t, cmd.Process.Signal(syscall.SIGTERM))
+				case "stopping":
+					stopping = true
+					if tc.force {
+						must(t, cmd.Process.Signal(syscall.SIGTERM))
+					}
+				}
+			}
+			err = cmd.Wait()
+			must(t, lines.Err())
+			if !stopping || ctx.Err() != nil || cmd.ProcessState.ExitCode() != tc.want {
+				t.Fatalf("hook received TERM=%v, exit %v, want %d", stopping, err, tc.want)
+			}
+			var r report
+			must(t, json.Unmarshal([]byte(c.check(0, "", "report").out), &r))
+			if r.Exit == nil || *r.Exit != tc.child || r.Capture != "complete" || r.HookFailed != tc.force {
+				t.Fatalf("unexpected report: %+v", r)
 			}
 		})
 	}
