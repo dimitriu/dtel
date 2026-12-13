@@ -1,72 +1,117 @@
-name: Test and release
+name: Validate v0.1.2
+run-name: Validate v0.1.2 on seven targets
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
+
 jobs:
-  merge:
-    runs-on: ubuntu-latest
-    outputs:
-      merged: ${{ steps.head.outputs.merged }}
-      version: ${{ steps.head.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: head
-        name: Check for a merge commit and its release tag
-        run: |
-          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
-            echo "merged=true" >> "$GITHUB_OUTPUT"
-            version=$(git tag --points-at HEAD --list 'v[0-9]*')
-            echo "version=$version" >> "$GITHUB_OUTPUT"
-          fi
-  test:
-    needs: merge
-    if: needs.merge.outputs.merged == 'true'
+  validate:
+    name: ${{ matrix.os }}/${{ matrix.arch }}
+    timeout-minutes: 25
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+        include:
+          - {os: linux, arch: amd64, runner: ubuntu-24.04}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
+          - {os: darwin, arch: amd64, runner: macos-15-intel}
+          - {os: darwin, arch: arm64, runner: macos-latest}
+          - {os: freebsd, arch: amd64, runner: ubuntu-24.04, bsd: '15.1'}
+          - {os: openbsd, arch: amd64, runner: ubuntu-24.04, bsd: '7.9'}
+          - {os: netbsd, arch: amd64, runner: ubuntu-24.04, bsd: '11.0'}
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 8f9b2a8b331e2e65a964bdbe70c4409847f106a5 # v0.1.2
           persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
-      - name: Check formatting
+      - name: Verify the published archive
+        id: archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: dtel-v0.1.2-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
+        run: |
+          mkdir package
+          cd "$RUNNER_TEMP"
+          gh release download v0.1.2 -R "$GITHUB_REPOSITORY" -p SHA256SUMS -p "$ARCHIVE"
+          echo "ce5577056b6b9d77ade790104361583d068df9cceff5556b55a994f92ac0b48e  SHA256SUMS" | shasum -a 256 -c -
+          awk -v file="$ARCHIVE" '$2 == file' SHA256SUMS > selected.sha256
+          shasum -a 256 -c selected.sha256
+          tar -xzf "$ARCHIVE" -C "$GITHUB_WORKSPACE/package"
+          go version -m "$GITHUB_WORKSPACE/package/dtel"
+      - name: Boot the BSD guest
+        id: guest
+        if: matrix.bsd
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          architecture: x86-64
+          version: ${{ matrix.bsd }}
+          shell: sh
+      - name: Run the published binary and exercise the OTLP receiver
+        if: ${{ !matrix.bsd }}
+        run: &smoke |
+          set -eu
+          uname -smr
+          command -v curl
+          cd package
+          test "$(./dtel --version)" = "dtel v0.1.2"
+          sh smoke.sh ./dtel
+      - name: Run the published binary and exercise the OTLP receiver in BSD
+        if: matrix.bsd
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: *smoke
+      - name: Cross-compile the Go test suite
+        id: compile
+        if: ${{ !cancelled() && steps.guest.outcome == 'success' }}
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
+        run: go test -c -o dtel.test .
+      - name: Run the Go test suite in the BSD guest
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: '"$PWD/dtel.test" -test.v -test.timeout=12m'
+      - name: Native checks and race detector
+        if: ${{ !matrix.bsd }}
         run: |
           files=$(gofmt -l .)
           test -z "$files" || { echo "$files"; exit 1; }
-      - name: Test minimum Go version
-        if: matrix.os == 'ubuntu-latest'
-        run: GOTOOLCHAIN=go$(awk '$1 == "go" {print $2}' go.mod) go test -count=1 ./...
-      - run: go vet ./...
-      - run: sh scripts/coverage.sh
-      - run: go test -race -count=1 ./...
-      - name: Fuzz NDJSON and protobuf
-        if: matrix.os == 'ubuntu-latest'
+          go vet ./...
+          sh scripts/coverage.sh
+          go test -race -count=1 ./...
+      - name: Minimum Go version and fuzz tests
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |
+          GOTOOLCHAIN=go$(awk '$1 == "go" {print $2}' go.mod) go test -count=1 ./...
           go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 5s .
           go test -run '^$' -fuzz '^FuzzBatch$' -fuzztime 5s .
-      - run: |
-          CGO_ENABLED=0 go build -o dtel .
-          sh scripts/smoke.sh ./dtel
+      - name: Rebuild from v0.1.2 and compare executable bytes
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
+        run: |
+          go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -X main.version=v0.1.2" -o "$RUNNER_TEMP/rebuilt" .
+          cmp "$RUNNER_TEMP/rebuilt" package/dtel
   integrations:
-    needs: merge
-    if: needs.merge.outputs.merged == 'true'
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 8f9b2a8b331e2e65a964bdbe70c4409847f106a5 # v0.1.2
           persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
-      - uses: actions/setup-dotnet@v6.1.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '11.0.x'
       - name: Install local database tools
@@ -86,25 +131,3 @@ jobs:
           DTEL_TEST_EXPORTS: '1'
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         run: go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' .
-  release:
-    needs: [merge, test, integrations]
-    if: needs.merge.outputs.version != ''
-    env:
-      VERSION: ${{ needs.merge.outputs.version }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: '1.27.5'
-      - run: sh scripts/release.sh "$VERSION"
-      - name: Publish tag assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd "dist/$VERSION"
-          gh release create "$VERSION" --verify-tag --generate-notes SHA256SUMS dtel-*.tar.gz
