@@ -14,21 +14,23 @@ import (
 )
 
 type report struct {
-	OTLPDigest string    `json:"otlp_sha256,omitempty"`
-	HookFailed bool      `json:"hook_failed,omitempty"`
-	Version    int       `json:"version"`
-	ID         string    `json:"id"`
-	Parent     string    `json:"parent_id,omitempty"`
-	Directory  string    `json:"directory"`
-	Started    time.Time `json:"started"`
-	Finished   time.Time `json:"finished"`
-	Duration   int64     `json:"duration_ms"`
-	Exit       *int      `json:"exit_code"`
-	Capture    string    `json:"capture"`
-	Logs       int       `json:"logs"`
-	Spans      int       `json:"spans"`
-	Metrics    int       `json:"metrics"`
-	Rejected   int       `json:"rejected_requests"`
+	InterruptedBy     int       `json:"interrupted_by,omitempty"`
+	SupervisionFailed bool      `json:"supervision_failed,omitempty"`
+	OTLPDigest        string    `json:"otlp_sha256,omitempty"`
+	HookFailed        bool      `json:"hook_failed,omitempty"`
+	Version           int       `json:"version"`
+	ID                string    `json:"id"`
+	Parent            string    `json:"parent_id,omitempty"`
+	Directory         string    `json:"directory"`
+	Started           time.Time `json:"started"`
+	Finished          time.Time `json:"finished"`
+	Duration          int64     `json:"duration_ms"`
+	Exit              *int      `json:"exit_code"`
+	Capture           string    `json:"capture"`
+	Logs              int       `json:"logs"`
+	Spans             int       `json:"spans"`
+	Metrics           int       `json:"metrics"`
+	Rejected          int       `json:"rejected_requests"`
 }
 
 func newReport(dir string) report {
@@ -56,12 +58,11 @@ func publish(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(value)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Link(f.Name(), path)
 	}
-	return os.Link(f.Name(), path)
+	return errors.Join(err, os.Remove(f.Name()))
 }
 
 func (r *report) seal(w *telemetry.Writer, captureErr error) error {

@@ -4,13 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -40,26 +46,36 @@ func preserve(w io.Writer, path string, body []byte) error {
 	return err
 }
 
-// Replay stops at the first uncertain result. Retrying a partially delivered
-// run can duplicate data. Redirects must never carry credentials elsewhere.
-func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
+// RFC 9110 field names are tokens. Only horizontal tabs are allowed
+// among the ASCII control characters in a field value.
+var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+// Replay sends original batches in order starting at fromBatch (one-based).
+// Redirects must never carry credentials elsewhere.
+func Replay(ctx context.Context, r io.Reader, endpoint, headers string, fromBatch int) error {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || strings.ContainsAny(endpoint, "?#") {
 		return errors.New("expected an HTTP(S) collector base URL without credentials or query")
 	}
 	h := make(http.Header)
 	if headers != "" {
-		for _, pair := range strings.Split(headers, ",") {
+		for pair := range strings.SplitSeq(strings.TrimSuffix(strings.TrimSpace(headers), ","), ",") {
 			key, value, ok := strings.Cut(pair, "=")
 			v, err := url.PathUnescape(value)
-			if !ok || err != nil || strings.TrimSpace(key) == "" || strings.ContainsAny(v, "\r\n") {
+			key = strings.TrimSpace(key)
+			if !ok || err != nil || !headerName.MatchString(key) || strings.IndexFunc(v, func(r rune) bool {
+				return r < ' ' && r != '\t' || r == 127
+			}) >= 0 {
 				return errors.New("invalid OTLP headers")
 			}
-			h.Set(strings.TrimSpace(key), v)
+			if strings.EqualFold(key, "Content-Encoding") && !strings.EqualFold(v, "identity") {
+				return errors.New("submit sends uncompressed OTLP, remove Content-Encoding")
+			}
+			h.Set(key, v)
 		}
 	}
 	h.Set("Content-Type", "application/x-protobuf")
-	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	reader := bufio.NewReader(r)
 	for i := 1; ; i++ {
 		if err := ctx.Err(); err != nil {
@@ -68,6 +84,9 @@ func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
 		var header [headerSize]byte
 		_, err := io.ReadFull(reader, header[:])
 		if errors.Is(err, io.EOF) {
+			if fromBatch > 1 && i <= fromBatch {
+				return fmt.Errorf("--from-batch %d exceeds %d saved batches", fromBatch, i-1)
+			}
 			return nil
 		}
 		if err != nil {
@@ -77,36 +96,97 @@ func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
 		if route < 1 || route > len(routes) || n > requestLimit {
 			return fmt.Errorf("invalid OTLP batch %d", i)
 		}
+		if i < fromBatch {
+			if _, err := io.CopyN(io.Discard, reader, int64(n)); err != nil {
+				return fmt.Errorf("skipping batch %d: %w", i, err)
+			}
+			continue
+		}
 		body := make([]byte, n)
 		if _, err = io.ReadFull(reader, body); err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(endpoint, "/")+routes[route-1], bytes.NewReader(body))
+		target := strings.TrimRight(endpoint, "/") + routes[route-1]
+		if err := sendBatch(ctx, &client, target, h, body); err != nil {
+			return fmt.Errorf("batch %d: %w", i, err)
+		}
+	}
+}
+
+const batchTimeout = 15 * time.Second
+
+// A batch has one deadline across attempts. Only explicit retryable
+// responses permit resending it. A lost response can mean delivery.
+func sendBatch(ctx context.Context, client *http.Client, target string, headers http.Header, body []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 		if err != nil {
 			return errors.New("invalid collector URL")
 		}
-		req.Header = h.Clone()
+		req.Header = headers.Clone()
 		res, err := client.Do(req)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return fmt.Errorf("batch %d: collector timed out", i)
-			}
-			return fmt.Errorf("batch %d: collector request failed", i)
+			return collectorError(err)
 		}
 		data, err := io.ReadAll(io.LimitReader(res.Body, requestLimit+1))
-		res.Body.Close()
-		if err != nil {
-			return err
-		}
-		if res.StatusCode != 200 {
-			return fmt.Errorf("batch %d: HTTP %d", i, res.StatusCode)
+		if err = errors.Join(err, res.Body.Close()); err != nil {
+			return collectorError(err)
 		}
 		if len(data) > requestLimit {
 			return errors.New("oversized OTLP response")
 		}
-		if err = checkResponse(data); err != nil {
-			return fmt.Errorf("batch %d: %w", i, err)
+		switch res.StatusCode {
+		case http.StatusOK:
+			return checkResponse(data)
+		case 408, 429, 502, 503, 504:
+			delay := retryDelay(res.Header.Get("Retry-After"), attempt)
+			if attempt >= 2 || delay >= time.Until(deadline) {
+				return fmt.Errorf("HTTP %d", res.StatusCode)
+			}
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return collectorError(ctx.Err())
+			}
+		default:
+			return fmt.Errorf("HTTP %d", res.StatusCode)
 		}
+	}
+}
+
+// Retry-After can be a delay in seconds or an absolute HTTP date.
+func retryDelay(value string, attempt int) time.Duration {
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		// Avoid duration overflow even for delays far beyond the deadline.
+		return time.Duration(min(seconds, uint64(batchTimeout/time.Second))) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(at))
+	}
+	base := 250 * time.Millisecond << attempt
+	return base + rand.N(base/2)
+}
+
+// Transport errors can contain the endpoint and untrusted response text.
+func collectorError(err error) error {
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return errors.New("collector timed out")
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return errors.New("collector connection refused")
+	case errors.As(err, &dns):
+		return errors.New("collector DNS lookup failed")
+	case errors.As(err, &cert):
+		return errors.New("collector TLS certificate verification failed")
+	default:
+		return errors.New("collector request failed")
 	}
 }
 
@@ -136,7 +216,7 @@ func checkResponse(data []byte) error {
 						return errors.New("invalid partial success")
 					}
 					if count > 0 {
-						return fmt.Errorf("collector rejected %d records", count)
+						return fmt.Errorf("collector rejected records: %d", count)
 					}
 				}
 				k = protowire.ConsumeFieldValue(field, t, partial)

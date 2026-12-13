@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
@@ -88,6 +89,7 @@ type file struct {
 // Writer owns a new directory. Call its methods from one goroutine.
 type Writer struct {
 	dir        string
+	lock       *os.File
 	files      map[string]*file
 	encoder    *zstd.Encoder
 	compressed []byte
@@ -101,10 +103,18 @@ func Create(dir string) (*Writer, error) {
 		return nil, err
 	}
 	if err = os.Mkdir(dir, 0700); err != nil {
-		enc.Close()
-		return nil, err
+		return nil, errors.Join(err, enc.Close())
 	}
-	return &Writer{dir: dir, files: make(map[string]*file), encoder: enc}, nil
+	// A lock on this run alone identifies its writer until close or process
+	// death. Readers never wait for it and no PID or heartbeat can go stale.
+	lock, err := os.Open(dir)
+	if err != nil {
+		return nil, errors.Join(err, enc.Close(), os.Remove(dir))
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, errors.Join(fmt.Errorf("lock run: %w", err), lock.Close(), enc.Close(), os.Remove(dir))
+	}
+	return &Writer{dir: dir, lock: lock, files: make(map[string]*file), encoder: enc}, nil
 }
 
 func (w *Writer) open(signal string) (*file, error) {
@@ -116,8 +126,7 @@ func (w *Writer) open(signal string) (*file, error) {
 	}
 	idx, err := os.OpenFile(base+".idx", flags, 0600)
 	if err != nil {
-		data.Close()
-		return nil, err
+		return nil, errors.Join(err, data.Close())
 	}
 	f := &file{digest: sha256.New(), data: data, index: idx}
 	w.files[signal] = f
@@ -137,7 +146,7 @@ func (w *Writer) Append(r Record) error {
 	if w.err != nil {
 		return w.err
 	}
-	if len(r.Raw) > maxRow || bytes.ContainsAny(r.Raw, "\r\n") || !utf8.Valid(r.Raw) || !json.Valid(r.Raw) {
+	if len(r.Raw) > MaxRowBytes || bytes.ContainsAny(r.Raw, "\r\n") || !utf8.Valid(r.Raw) || !json.Valid(r.Raw) {
 		return errors.New("invalid NDJSON record")
 	}
 	f := w.files[r.Signal]
@@ -183,7 +192,9 @@ func (w *Writer) publish(f *file) error {
 	if _, err := f.index.Write(e[:]); err != nil {
 		return err
 	}
-	f.digest.Write(e[:])
+	if _, err := f.digest.Write(e[:]); err != nil {
+		return err
+	}
 	f.offset += uint64(len(b))
 	f.published += f.pending
 	f.pending = 0
@@ -208,6 +219,7 @@ func (w *Writer) Close() (err error) {
 		if err != nil {
 			err = errors.Join(err, MarkIncomplete(w.dir))
 		}
+		err = errors.Join(err, w.lock.Close())
 	}()
 	if err := w.finish(false); err != nil {
 		return err
@@ -221,7 +233,15 @@ func (w *Writer) Close() (err error) {
 		return err
 	}
 	path := filepath.Join(w.dir, manifestFile)
-	if err := os.WriteFile(path+".tmp", b, 0600); err != nil {
+	tmp, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(b)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
@@ -230,7 +250,7 @@ func (w *Writer) Close() (err error) {
 // Abort leaves published rows available and reports cleanup failures.
 // The caller already has any error returned by Append or Flush.
 func (w *Writer) Abort() error {
-	return errors.Join(w.finish(true), MarkIncomplete(w.dir))
+	return errors.Join(w.finish(true), MarkIncomplete(w.dir), w.lock.Close())
 }
 
 func (w *Writer) finish(aborting bool) error {
@@ -242,6 +262,10 @@ func (w *Writer) finish(aborting bool) error {
 		err = w.Flush()
 	}
 	for _, f := range w.files {
+		// Sync once at seal, never per export or frame.
+		if !aborting && err == nil {
+			err = errors.Join(f.data.Sync(), f.index.Sync())
+		}
 		err = errors.Join(err, f.data.Close(), f.index.Close())
 	}
 	err = errors.Join(err, w.encoder.Close())

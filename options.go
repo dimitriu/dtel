@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,7 +23,7 @@ Usage
   dtel [CAPTURE OPTIONS] -- PROGRAM [ARG ...]
   dtel [OPTIONS] [PATTERN]
   dtel mark [--trace ID] [--traceparent] NAME
-  dtel submit --endpoint URL DIR
+  dtel submit --endpoint URL [--from-batch N] DIR
   dtel [OPTIONS] report [DIR]
   dtel [OPTIONS] stats [--follow] [FILE | -]
   dtel [OPTIONS] slice [FILE | -]
@@ -31,7 +32,9 @@ Usage
 
 Commands
   -- PROGRAM [ARG ...]  Run PROGRAM with its arguments and capture OTLP.
-                        Paths starting with /, ./ or ../ can omit --.
+                        Without --, a path starting with /, ./ or ../ or a
+                        program name followed by arguments also runs a
+                        program. Built-in commands take precedence.
   PATTERN               Search NDJSON lines with a Go regular expression.
                         Omit the pattern to select by filters or inputs.
   mark                  Record a named boundary inside the current run.
@@ -45,7 +48,7 @@ Commands
 Options
   --preserve-otlp       Retain original protobuf bodies for later submission.
   --hooks DIR           Run trusted pre-start, after-start and after-exit files.
-  --hook-timeout TIME   Wait for each hook (default 5s).
+  --hook-timeout DURATION  Wait for each hook (default 5s).
   --report-file PATH    Copy the final report to a new file (capture/write).
   --store ROOT          Directory for new runs and searches (default /tmp).
   --debug               Print diagnostics to stderr. Use --debug=false to
@@ -73,9 +76,10 @@ Filters for search, slice, stats, csv and write
 Command options
   --traceparent         Print the marker context for a downstream request.
   --endpoint URL        Collector base URL for submit.
+  --from-batch N        Start submit at batch N (first batch is 1).
   --follow              After slice or stats, read new frames until seal.
-  --idle-timeout TIME   Stop after TIME without frames (5m, 0 inside a run).
-                        Set 0 to wait until the run closes.
+  --idle-timeout DURATION  Stop after this long without frames (default 5m,
+                           0 inside a run). Use 0 to wait for the seal.
   --fields LIST         Required for csv. List top-level fields in order,
                         separated by commas. Missing, null and empty values
                         become quoted empty strings.
@@ -86,11 +90,13 @@ Arguments and defaults
   Place options before the pattern or file. Common options can go on
   either side of slice, stats, csv or write. Put --fields after csv and --format
   after write. For non-boolean values, use --name VALUE or --name=VALUE.
-  TIME is an RFC3339 timestamp or a duration ago, such as 10m or 1h30m.
+  DURATION is a time span such as 10m or 1h30m.
+  TIME is an RFC3339 timestamp (fractional seconds allowed) or a duration ago.
   All filters apply together. Searches default to all runs in the store.
   Only write can combine --store with an input path.
   Without inputs, slice, stats and csv use the current run (DTEL_DIR),
-  a configured store or stdin, in that order. Explicit --store wins. Write reads stdin.
+  a configured store or stdin, in that order. Report uses the current run
+  or the store and needs a final report. Explicit --store wins. Write reads stdin.
   Configuration flags map to uppercase variables such as DTEL_SIGNAL.
   --endpoint uses DTEL_SUBMIT_ENDPOINT, cleared for the command and hooks.
   Help and version are CLI-only.
@@ -114,6 +120,7 @@ type options struct {
 	traceparent                    bool
 	showVersion                    bool
 	endpoint                       string
+	fromBatch                      int
 	preserve                       bool
 	follow                         bool
 	idle                           time.Duration
@@ -124,13 +131,13 @@ type options struct {
 	inputs, program                []string
 	query                          telemetry.Query
 	debug, help, explicitStore     bool
-	stderr                         io.Writer
+	diag                           *log.Logger
 	configEnv                      map[string]bool // option defaults to remove from the child
 }
 
 func (o *options) debugf(format string, args ...any) {
 	if o.debug {
-		fmt.Fprintf(o.stderr, "dtel: "+format+"\n", args...)
+		o.diag.Printf(format, args...)
 	}
 }
 
@@ -192,6 +199,9 @@ func parse(args []string, o *options) error {
 		}
 	})
 	if invalid != "" {
+		if invalid == "f" {
+			return errors.New("-f cannot be used with this command")
+		}
 		return fmt.Errorf("--%s cannot be used with this command", invalid)
 	}
 	if o.runID != "" && len(o.inputs) > 0 {
@@ -239,6 +249,7 @@ func arguments(fs *flag.FlagSet, o *options, args []string) error {
 	// the wrapper a complete list of defaults to remove from its children.
 	fs.BoolVar(&o.traceparent, "traceparent", false, "print trace context")
 	fs.StringVar(&o.endpoint, "endpoint", "", "collector base URL")
+	fs.IntVar(&o.fromBatch, "from-batch", 1, "first batch to submit")
 	fs.BoolVar(&o.follow, "follow", false, "follow a live run")
 	idle := 5 * time.Minute
 	if os.Getenv("DTEL_DIR") != "" {
@@ -250,6 +261,8 @@ func arguments(fs *flag.FlagSet, o *options, args []string) error {
 
 	if !forced {
 		switch rest[0] {
+		case "compact":
+			return errors.New("compact was renamed, use dtel stats (or --regexp compact to search)")
 		case "mark", "submit", "stats", "report", "slice", "csv", "write":
 			o.command = rest[0]
 			return commandArgs(fs, o, rest[1:])
@@ -261,7 +274,11 @@ func arguments(fs *flag.FlagSet, o *options, args []string) error {
 	}
 	o.program = rest
 	o.configEnv = make(map[string]bool)
-	fs.VisitAll(func(f *flag.Flag) { o.configEnv[envName(f.Name)] = true })
+	fs.VisitAll(func(f *flag.Flag) {
+		if key := envName(f.Name); key != "" {
+			o.configEnv[key] = true
+		}
+	})
 	return nil
 }
 
@@ -271,10 +288,13 @@ func commandArgs(fs *flag.FlagSet, o *options, args []string) error {
 	}
 	if o.command == "mark" {
 		if fs.NArg() != 1 || fs.Arg(0) == "" {
-			return errors.New("mark requires a name")
+			return errors.New("mark requires exactly one name")
 		}
 		o.marker = fs.Arg(0)
 		return nil
+	}
+	if fs.NArg() > 1 && strings.HasPrefix(fs.Arg(1), "-") && fs.Arg(1) != "-" {
+		return fmt.Errorf("put options such as %s before the input path", fs.Arg(1))
 	}
 	if fs.NArg() > 1 || (fs.NArg() > 0 && len(o.inputs) > 0) {
 		return errors.New("use repeated -f to select multiple inputs")
@@ -315,8 +335,18 @@ func validate(o *options, signals, from, to string) error {
 	if o.command == "write" && o.format != "ndjson" && o.format != "otlp-json" {
 		return errors.New("expected --format ndjson or otlp-json")
 	}
-	if o.command == "csv" && o.fields == "" {
-		return errors.New("csv requires --fields")
+	if o.command == "submit" && o.fromBatch < 1 {
+		return errors.New("expected a positive --from-batch")
+	}
+	if o.command == "csv" {
+		if o.fields == "" {
+			return errors.New("csv requires --fields")
+		}
+		for field := range strings.SplitSeq(o.fields, ",") {
+			if field == "" || strings.TrimSpace(field) != field {
+				return errors.New("--fields requires nonempty names without surrounding whitespace")
+			}
+		}
 	}
 	if signals != "" {
 		q.Signals = strings.Split(signals, ",")
@@ -371,7 +401,7 @@ func (o *options) accepts(name string) bool {
 		return o.command != "" && o.command != "mark"
 	case "run-id":
 		return o.command == "match" || o.command == "report" || o.command == "slice" || o.command == "csv" || o.command == "stats"
-	case "endpoint":
+	case "endpoint", "from-batch":
 		return o.command == "submit"
 	case "format":
 		return o.command == "write"
@@ -389,7 +419,10 @@ func (o *options) accepts(name string) bool {
 }
 
 func envName(name string) string {
-	if name == "endpoint" {
+	switch name {
+	case "f", "h", "help", "version":
+		return ""
+	case "endpoint":
 		return "DTEL_SUBMIT_ENDPOINT"
 	}
 	return "DTEL_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
@@ -404,7 +437,8 @@ func (o *options) environment(fs *flag.FlagSet) error {
 	var err error
 	fs.VisitAll(func(f *flag.Flag) {
 		name := f.Name
-		if err != nil || explicit[name] || name == "h" || name == "help" || name == "version" || name == "f" {
+		key := envName(name)
+		if err != nil || explicit[name] || key == "" {
 			return
 		}
 		if !o.accepts(name) {
@@ -413,7 +447,6 @@ func (o *options) environment(fs *flag.FlagSet) error {
 		if name == "run-id" && (len(o.inputs) > 0 || o.explicitStore) {
 			return
 		}
-		key := envName(name)
 		v := os.Getenv(key)
 		if v == "" {
 			return

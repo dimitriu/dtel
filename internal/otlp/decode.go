@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -80,10 +81,10 @@ func base(signal string, ts uint64, res row, scope *common.InstrumentationScope,
 }
 
 func (r row) ids(t, s []byte) {
-	if len(t) > 0 {
+	if validID(t, 16) {
 		r["trace_id"] = hex.EncodeToString(t)
 	}
-	if len(s) > 0 {
+	if validID(s, 8) {
 		r["span_id"] = hex.EncodeToString(s)
 	}
 }
@@ -137,9 +138,12 @@ func decode(path string, b []byte, unmarshal func([]byte, proto.Message) error, 
 			res := attrs(group.Resource.GetAttributes())
 			for _, scope := range group.ScopeSpans {
 				for _, s := range scope.Spans {
+					if !validID(s.TraceId, 16) || !validID(s.SpanId, 8) {
+						return errors.New("OTLP span requires trace_id and span_id")
+					}
 					r := base("span", s.EndTimeUnixNano, res, scope.Scope, s.Attributes)
 					r.ids(s.TraceId, s.SpanId)
-					if len(s.ParentSpanId) > 0 {
+					if validID(s.ParentSpanId, 8) {
 						r["parent_id"] = hex.EncodeToString(s.ParentSpanId)
 					}
 					r["name"] = s.Name
@@ -336,8 +340,25 @@ func (b *budget) repeated(kind protoreflect.Kind, data []byte) error {
 	return nil
 }
 
+// OTLP represents these fields as raw bytes in protobuf and hex in JSON.
+// Enforce wire sizes here. Only the decoded record knows whether an
+// all-zero ID is missing optional context or an invalid required ID.
+func idSize(name string) int {
+	switch name {
+	case "trace_id", "traceId":
+		return 16
+	case "span_id", "spanId", "parent_span_id", "parentSpanId":
+		return 8
+	}
+	return 0
+}
+
+func validID(id []byte, size int) bool {
+	return len(id) == size && !bytes.Equal(id, make([]byte, size))
+}
+
 // Walk message boundaries before materializing the tree.
-func (limits *budget) check(b []byte, desc protoreflect.MessageDescriptor, depth int) error {
+func (b *budget) check(data []byte, desc protoreflect.MessageDescriptor, depth int) error {
 	if depth > maxDepth {
 		return errors.New("OTLP nesting limit exceeded")
 	}
@@ -346,41 +367,46 @@ func (limits *budget) check(b []byte, desc protoreflect.MessageDescriptor, depth
 	case "LogRecord", "Span", "NumberDataPoint", "HistogramDataPoint", "ExponentialHistogramDataPoint", "SummaryDataPoint":
 		record = true
 	}
-	if err := limits.message(record); err != nil {
+	if err := b.message(record); err != nil {
 		return err
 	}
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
 		if n < 0 {
 			return protowire.ParseError(n)
 		}
-		b = b[n:]
+		data = data[n:]
 		field := desc.Fields().ByNumber(num)
 		var value []byte
 		if typ == protowire.BytesType {
 			var k int
-			value, k = protowire.ConsumeBytes(b)
+			value, k = protowire.ConsumeBytes(data)
 			if k < 0 {
 				return protowire.ParseError(k)
 			}
+			if field != nil && field.Kind() == protoreflect.BytesKind && len(value) != 0 {
+				if size := idSize(string(field.Name())); size != 0 && len(value) != size {
+					return fmt.Errorf("invalid OTLP %s", field.Name())
+				}
+			}
 			if field != nil && field.Message() != nil {
-				if err := limits.check(value, field.Message(), depth+1); err != nil {
+				if err := b.check(value, field.Message(), depth+1); err != nil {
 					return err
 				}
 			}
-			b = b[k:]
+			data = data[k:]
 		} else {
-			n = protowire.ConsumeFieldValue(num, typ, b)
+			n = protowire.ConsumeFieldValue(num, typ, data)
 			if n < 0 {
 				return protowire.ParseError(n)
 			}
-			b = b[n:]
+			data = data[n:]
 		}
 		if field != nil && field.IsList() && field.Message() == nil {
 			if !field.IsPacked() {
 				value = nil // a repeated string or byte string counts once
 			}
-			if err := limits.repeated(field.Kind(), value); err != nil {
+			if err := b.repeated(field.Kind(), value); err != nil {
 				return err
 			}
 		}
@@ -415,11 +441,22 @@ func decodeBatch(path string, b []byte, unmarshal func([]byte, proto.Message) er
 		if size > maxBatchSize || len(records) >= maxRecords {
 			return errors.New("expanded batch exceeds limit")
 		}
-		record, err := telemetry.Parse(bytes.Clone(buf.Bytes()[:buf.Len()-1]))
-		if err != nil {
-			return err
+		// base already populated the envelope. Keep a single copy of
+		// the encoded row for the batch without decoding it again.
+		if buf.Len()-1 > telemetry.MaxRowBytes {
+			return errors.New("expanded record exceeds 8 MiB")
 		}
-		records = append(records, record)
+		ts, err := strconv.ParseInt(r["ts"].(string), 10, 64)
+		if err != nil {
+			return fmt.Errorf("ts: %w", err)
+		}
+		service, _ := r["service"].(string)
+		traceID, _ := r["trace_id"].(string)
+		status, _ := r["status"].(string)
+		records = append(records, telemetry.Record{
+			Raw:    bytes.Clone(buf.Bytes()[:buf.Len()-1]),
+			Signal: r["signal"].(string), Time: ts, Service: service, TraceID: traceID, SpanStatus: status,
+		})
 		return nil
 	})
 	if err != nil {

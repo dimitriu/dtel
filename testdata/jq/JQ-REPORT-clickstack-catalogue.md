@@ -4,9 +4,9 @@ All SQL below was copied from files fetched with curl. Three things to know befo
 
 - **Macros:** dashboard SQL contains `$__timeFilter(...)`, `$__timeInterval(...)`, `$__filters`, `${var}` and `{name:Type}` placeholders. They are reproduced as published; the documented expansions are in Q20.
 - **HyperDX-generated SQL:** this comes from Jest snapshot files. I removed the enclosing quotes and unescaped the backticks; the text is otherwise unchanged.
-- **Schema drift:** several doc examples use a `TimestampTime` column that the current `otel_logs` schemas do not have (see 1.7).
+- **Schema drift:** several doc examples use a `TimestampTime` column that the current `otel_logs` schemas do not have (see section 1.5).
 
-Raw downloads are in `/private/tmp/claude-501/s/496371685298/scratchpad/dl` (scratchpad, may be cleared).
+Section 3 lists the source URLs and the results of the original downloads.
 
 ## Section 1: Schemas
 

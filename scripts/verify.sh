@@ -9,12 +9,20 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 (
   cd "$out"
-  if command -v sha256sum >/dev/null; then
-    sha256sum -c SHA256SUMS
-  else
-    shasum -a 256 -c SHA256SUMS
+  export LC_ALL=C
+  set -- dtel-*.tar.gz
+  if [ "$#" -ne 7 ]; then
+    echo "expected exactly seven release archives, found $#" >&2
+    exit 1
   fi
+  if command -v sha256sum >/dev/null; then
+    sha256sum "$@" > "$stage/checksums"
+  else
+    shasum -a 256 "$@" > "$stage/checksums"
+  fi
+  cmp "$stage/checksums" SHA256SUMS
 )
+executed=false
 for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 openbsd-amd64 netbsd-amd64; do
   name=dtel-$version-$target.tar.gz
   grep -Fq "  $name" "$out/SHA256SUMS"
@@ -22,16 +30,23 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 op
   mkdir "$dir"
   tar -xzf "$out/$name" -C "$dir"
   test -s "$dir/LICENSE" && test -s "$dir/THIRD_PARTY_NOTICES" || exit 1
+  grep -Fxq 'internal/snapref/LICENSE' "$dir/THIRD_PARTY_NOTICES"
+  grep -Fxq 'zstd/internal/xxhash/LICENSE.txt' "$dir/THIRD_PARTY_NOTICES"
+  test -s "$dir/testdata/jq/JQ-REPORT.md"
+  test -s "$dir/testdata/jq/JQ-REPORT-clickstack-catalogue.md"
   go version -m "$dir/dtel" > "$dir/build"
   grep -q "GOOS=${target%-*}$" "$dir/build"
   grep -q "GOARCH=${target#*-}$" "$dir/build"
   grep -q 'CGO_ENABLED=0$' "$dir/build"
   if [ "$host" = "$target" ]; then
     echo "$target: running native smoke test"
-    test "$(env -i PATH="$PATH" "$dir/dtel" --version)" = "dtel $version"
-    sh "$dir/smoke.sh" "$dir/dtel"
+    sh "$dir/smoke.sh" "$dir/dtel" "$version"
     echo "$target: passed"
+    executed=true
   else
     echo "$target: build metadata verified, not executed"
   fi
 done
+if [ "$executed" = false ]; then
+  echo "$host: checksums and build settings verified, no matching binary to run" >&2
+fi

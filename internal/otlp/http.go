@@ -2,6 +2,7 @@ package otlp
 
 import (
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,13 +59,16 @@ func (r *Receiver) Finish() (int, int64, error) {
 // ServeHTTP acknowledges a protobuf export after publishing all its rows.
 func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/x-protobuf")
-	media, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	media, _, mediaErr := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	if mediaErr != nil {
+		media = ""
+	}
 	path := req.URL.Path
 	signal := slices.Contains(routes, path)
-	// Health checks on unrelated paths are not export attempts.
+	// An empty health probe can also target an export path.
 	probe := (req.Method == "GET" || req.Method == "HEAD" || req.Method == "OPTIONS") &&
-		!signal && media != "application/x-protobuf" && req.ContentLength == 0
-	reject := func(status, code int, msg string) {
+		media != "application/x-protobuf" && req.ContentLength == 0
+	reject := func(status, code int, msg string) bool {
 		if !probe {
 			r.mu.Lock()
 			if r.rejected == 0 {
@@ -75,12 +79,22 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			r.mu.Unlock()
 		}
 		// google.rpc.Status: int32 code = 1, string message = 2.
+		if media == "application/json" {
+			w.Header().Set("Content-Type", media)
+			w.WriteHeader(status)
+			return json.NewEncoder(w).Encode(struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			}{code, msg}) == nil
+		}
 		b := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), uint64(code))
 		b = protowire.AppendString(protowire.AppendTag(b, 2, protowire.BytesType), msg)
 		w.WriteHeader(status)
-		w.Write(b)
+		_, err := w.Write(b)
+		return err == nil
 	}
 	if req.Method != "POST" {
+		w.Header().Set("Allow", "POST")
 		reject(405, 3, "POST required")
 		return
 	}
@@ -92,8 +106,22 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		reject(415, 3, "expected application/x-protobuf")
 		return
 	}
+	tooLarge := func() {
+		if !reject(413, 8, "request exceeds 4 MiB") {
+			return
+		}
+		// A client that writes before reading can lose the response to
+		// a TCP reset. Discard a bounded tail without buffering or decoding it.
+		if req.Header.Get("Expect") == "" && req.ContentLength <= 2*requestLimit {
+			if http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Second)) == nil {
+				if _, err := io.Copy(io.Discard, io.LimitReader(req.Body, 2*requestLimit)); err != nil {
+					return
+				}
+			}
+		}
+	}
 	if req.ContentLength > requestLimit {
-		reject(413, 8, "request exceeds 4 MiB")
+		tooLarge()
 		return
 	}
 	// Wait out short bursts without buffering any additional bodies.
@@ -101,7 +129,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
 	case <-req.Context().Done():
-		reject(408, 4, "request canceled")
+		reject(408, 1, "request canceled")
 		return
 	case <-time.After(admissionTimeout):
 		reject(503, 14, "receiver busy")
@@ -109,7 +137,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	b, err := readBody(w, req)
 	if _, oversized := errors.AsType[*http.MaxBytesError](err); oversized || len(b) > requestLimit {
-		reject(413, 8, "request exceeds 4 MiB")
+		tooLarge()
 		return
 	}
 	if errors.Is(err, errCompression) {
@@ -135,7 +163,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 var errCompression = errors.New("unsupported compression")
 
-func readBody(w http.ResponseWriter, req *http.Request) ([]byte, error) {
+func readBody(w http.ResponseWriter, req *http.Request) (body []byte, result error) {
 	var src io.Reader = http.MaxBytesReader(w, req.Body, requestLimit)
 	switch strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding"))) {
 	case "", "identity":
@@ -144,7 +172,7 @@ func readBody(w http.ResponseWriter, req *http.Request) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		defer gz.Close()
+		defer func() { result = errors.Join(result, gz.Close()) }()
 		src = gz
 	default:
 		return nil, errCompression

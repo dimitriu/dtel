@@ -10,6 +10,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -48,7 +49,20 @@ const span = `{"v":1,"ts":"1704067200000000002","signal":"span","service":"auth"
 // so os.Exit, signals and process-wide environment changes stay isolated.
 func TestMain(m *testing.M) {
 	if os.Getenv("DTEL_TEST_ROLE") == "cli" || os.Args[0] == watcherName {
-		os.Unsetenv("DTEL_TEST_ROLE")
+		// Set both dispositions across exec without relying on the shell's
+		// handling of ignored signals, which varies across platforms.
+		if os.Getenv("DTEL_TEST_IGNORE_SIGNALS") == "1" {
+			if err := os.Unsetenv("DTEL_TEST_IGNORE_SIGNALS"); err != nil {
+				panic(err)
+			}
+			signal.Ignore(syscall.SIGHUP, os.Interrupt)
+			if err := syscall.Exec(os.Args[0], os.Args, os.Environ()); err != nil {
+				panic(err)
+			}
+		}
+		if err := os.Unsetenv("DTEL_TEST_ROLE"); err != nil {
+			panic(err)
+		}
 		// A Go panic and a CLI error both exit 2. Capture runtime failures
 		// separately, including panics in receiver goroutines.
 		if path := os.Getenv("DTEL_TEST_CRASH"); path != "" {
@@ -59,7 +73,9 @@ func TestMain(m *testing.M) {
 			if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
 				panic(err)
 			}
-			f.Close()
+			if err := f.Close(); err != nil {
+				panic(err)
+			}
 		}
 		// Limit only this CLI subprocess. The kernel fails actual writes
 		// past the limit without filling the machine's disk.
@@ -75,6 +91,9 @@ func TestMain(m *testing.M) {
 			}
 		}
 		main()
+		if os.Args[0] == watcherName && os.Getenv("DTEL_TEST_WATCHER_FAILURE") == "1" {
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -112,8 +131,16 @@ func must(t testing.TB, err error) {
 	}
 }
 
+func closeForTest(t testing.TB, closer io.Closer) {
+	t.Helper()
+	if err := closer.Close(); err != nil {
+		t.Errorf("close %T: %v", closer, err)
+	}
+}
+
 func (c cli) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], args...)
+	cmd.WaitDelay = time.Second
 	// Model a CI job even when go test itself has a controlling terminal.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	for _, entry := range os.Environ() {
@@ -144,7 +171,7 @@ func (c cli) run(input string, args ...string) result {
 		cmd.Stdout = c.stdout
 	}
 	if err := cmd.Run(); err != nil {
-		if _, ok := err.(*exec.ExitError); !ok || ctx.Err() != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok || ctx.Err() != nil {
 			c.t.Fatalf("dtel %q: %v %s", args, err, diag.String())
 		}
 	}
@@ -158,6 +185,13 @@ func (c cli) check(code int, input string, args ...string) result {
 		c.t.Fatalf("dtel %q: exit %d, want %d: %s", args, r.code, code, r.diag)
 	}
 	return r
+}
+
+func (c cli) fails(reason, input string, args ...string) {
+	c.t.Helper()
+	if r := c.check(2, input, args...); !strings.Contains(r.diag, reason) {
+		c.t.Fatalf("dtel %q: want %q in %q", args, reason, r.diag)
+	}
 }
 
 func (c cli) want(input, want string, args ...string) {
@@ -196,6 +230,8 @@ func TestReadme(t *testing.T) {
 			c.env["DTEL_TEST_EXIT"] = strconv.Itoa(code)
 			c.env["OTEL_EXPORTER_OTLP_HEADERS"] = "secret"
 			c.env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = "https://example.invalid"
+			c.env["OTEL_EXPORTER_OTLP_COMPRESSION"] = "zstd"
+			c.env["OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"] = "zstd"
 			c.env["OTEL_EXPORTER_OTLP_METRICS_HEADERS"] = "secret"
 			c.env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] = "grpc"
 			r := c.check(code, "", "--", os.Args[0], "-test.run=^TestProducer$")
@@ -232,7 +268,8 @@ func TestProducer(t *testing.T) {
 		t.Skip("only run as the wrapped workload")
 	}
 	produce(t)
-	fmt.Println("workload stdout")
+	_, err = fmt.Println("workload stdout")
+	must(t, err)
 	os.Exit(code)
 }
 
@@ -243,7 +280,8 @@ func produce(t *testing.T) {
 		os.Getenv("DTEL_ID") != filepath.Base(os.Getenv("DTEL_DIR")) {
 		t.Fatal("missing execution context")
 	}
-	for _, key := range []string{"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"} {
+	for _, key := range []string{"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_COMPRESSION", "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"} {
 		if _, ok := os.LookupEnv(key); ok {
 			t.Fatalf("inherited %s", key)
 		}
@@ -253,7 +291,7 @@ func produce(t *testing.T) {
 	}
 	res := &resource.Resource{Attributes: []*common.KeyValue{{Key: "service.name", Value: str("checkout")}}}
 	log := &logs.LogRecord{TimeUnixNano: 12, Body: str("hello")}
-	span := &trace.Span{Name: "charge", StartTimeUnixNano: 10, EndTimeUnixNano: 15, Status: &trace.Status{Code: trace.Status_STATUS_CODE_ERROR}}
+	span := &trace.Span{TraceId: bytes.Repeat([]byte{1}, 16), SpanId: bytes.Repeat([]byte{2}, 8), Name: "charge", StartTimeUnixNano: 10, EndTimeUnixNano: 15, Status: &trace.Status{Code: trace.Status_STATUS_CODE_ERROR}}
 	point := &metrics.NumberDataPoint{TimeUnixNano: 16, Value: &metrics.NumberDataPoint_AsInt{AsInt: 9007199254740993}}
 	ratio := &metrics.NumberDataPoint{TimeUnixNano: 17, Value: &metrics.NumberDataPoint_AsDouble{AsDouble: 0.5}}
 	metric := &metrics.Metric{Name: "orders", Data: &metrics.Metric_Gauge{Gauge: &metrics.Gauge{DataPoints: []*metrics.NumberDataPoint{point, ratio}}}}
@@ -273,7 +311,12 @@ func produce(t *testing.T) {
 			t.Fatal(path, status)
 		}
 	}
-	if os.Getenv("DTEL_TEST_REJECT") == "1" {
+	if os.Getenv("DTEL_TEST_REJECT") == "2" {
+		if got := post(t, endpoint, "/"+strings.Repeat("x", 108)+"hidden?secret", protobuf, "", nil); got != 404 {
+			t.Fatal(got)
+		}
+	}
+	if os.Getenv("DTEL_TEST_REJECT") != "" {
 		if status := post(t, endpoint, "/v1/logs", protobuf, "", []byte{0xff}); status != 400 {
 			t.Fatal(status)
 		}
@@ -301,10 +344,16 @@ func post(t *testing.T, endpoint, path, typ, encoding string, body []byte) int {
 	req.Header.Set("Content-Encoding", encoding)
 	resp, err := http.DefaultClient.Do(req)
 	must(t, err)
-	defer resp.Body.Close()
 	reply, err := io.ReadAll(resp.Body)
-	must(t, err)
-	if (resp.StatusCode == 200) != (len(reply) == 0) || resp.Header.Get("Content-Type") != protobuf {
+	must(t, errors.Join(err, resp.Body.Close()))
+	wantType := protobuf
+	if typ == "application/json" {
+		wantType = typ
+		if !json.Valid(reply) || !bytes.Contains(reply, []byte(`"code":3`)) {
+			t.Fatalf("invalid JSON status: %q", reply)
+		}
+	}
+	if (resp.StatusCode == 200) != (len(reply) == 0) || resp.Header.Get("Content-Type") != wantType {
 		t.Fatalf("%s: %s, unexpected response %q", path, resp.Status, reply)
 	}
 	return resp.StatusCode
@@ -323,10 +372,12 @@ func (c cli) capture(t *testing.T, send func(dir, endpoint string) int) string {
 	must(t, err)
 	out, err := cmd.StdoutPipe()
 	must(t, err)
-	must(t, cmd.Start())
+	startCLI(t, cmd)
 	var want int
 	defer func() {
-		in.Close()
+		if err := in.Close(); err != nil {
+			t.Error(err)
+		}
 		err := cmd.Wait()
 		if !t.Failed() && (ctx.Err() != nil || cmd.ProcessState.ExitCode() != want) {
 			t.Fatalf("capture: %v, want exit %d: %s", err, want, diag.String())
@@ -354,7 +405,11 @@ func pendingExport(t *testing.T, endpoint string) func() {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
 	must(t, err)
-	t.Cleanup(func() { conn.Close() })
+	t.Cleanup(func() {
+		if conn != nil {
+			closeForTest(t, conn)
+		}
+	})
 	must(t, conn.SetDeadline(time.Now().Add(9*time.Second)))
 	body := observed(3)
 	_, err = fmt.Fprintf(conn, "POST /v1/logs HTTP/1.1\r\nHost: localhost\r\nContent-Type: %s\r\nContent-Length: %d\r\nExpect: 100-continue\r\n\r\n", protobuf, len(body))
@@ -364,7 +419,7 @@ func pendingExport(t *testing.T, endpoint string) func() {
 		t.Helper()
 		resp, err := http.ReadResponse(reader, nil)
 		must(t, err)
-		resp.Body.Close()
+		must(t, resp.Body.Close())
 		if resp.StatusCode != status {
 			t.Fatalf("got %s, want %d", resp.Status, status)
 		}
@@ -375,6 +430,7 @@ func pendingExport(t *testing.T, endpoint string) func() {
 		must(t, err)
 		check(200)
 		must(t, conn.Close())
+		conn = nil
 	}
 }
 
@@ -394,7 +450,7 @@ func TestReceiverConcurrency(t *testing.T) {
 				// Send the fifth export before releasing any bodies.
 				conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
 				must(t, err)
-				defer conn.Close()
+				defer closeForTest(t, conn)
 				req, err := http.NewRequestWithContext(t.Context(), "POST", endpoint+"/v1/logs", bytes.NewReader(observed(4)))
 				must(t, err)
 				req.Header.Set("Content-Type", protobuf)
@@ -408,7 +464,7 @@ func TestReceiverConcurrency(t *testing.T) {
 				must(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 				resp, err := http.ReadResponse(reader, req)
 				must(t, err)
-				resp.Body.Close()
+				must(t, resp.Body.Close())
 				if resp.StatusCode != 200 {
 					t.Fatal(resp.Status)
 				}
@@ -433,6 +489,140 @@ func TestReceiverConcurrency(t *testing.T) {
 	}
 }
 
+func TestCancelledExport(t *testing.T) {
+	c := newCLI(t)
+	c.capture(t, func(_, endpoint string) int {
+		var finish [4]func()
+		for i := range finish {
+			finish[i] = pendingExport(t, endpoint)
+		}
+		conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
+		must(t, err)
+		defer closeForTest(t, conn)
+		must(t, conn.SetDeadline(time.Now().Add(4*time.Second)))
+		// Half-close an empty export while it waits for a slot. The
+		// server sees EOF but we can still read its protobuf status.
+		_, err = fmt.Fprintf(conn, "POST /v1/logs HTTP/1.1\r\nHost: localhost\r\nContent-Type: %s\r\nContent-Length: 0\r\n\r\n", protobuf)
+		must(t, err)
+		must(t, conn.(*net.TCPConn).CloseWrite())
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		must(t, err)
+		body, err := io.ReadAll(resp.Body)
+		must(t, errors.Join(err, resp.Body.Close()))
+		if resp.StatusCode != 408 || !bytes.HasPrefix(body, []byte{8, 1}) {
+			t.Fatalf("expected CANCELLED, got HTTP %d %x", resp.StatusCode, body)
+		}
+		for _, send := range finish {
+			send()
+		}
+		return 2
+	})
+}
+
+func TestOTLPIdentifiers(t *testing.T) {
+	c := newCLI(t)
+	traceID := bytes.Repeat([]byte{0xab}, 16)
+	spanID := bytes.Repeat([]byte{0xcd}, 8)
+	good := &logs.LogRecord{TraceId: traceID, SpanId: spanID, TimeUnixNano: 1}
+	dir := c.capture(t, func(_, endpoint string) int {
+		for _, bad := range []*logs.LogRecord{{TraceId: traceID[:3]}, {SpanId: traceID}} {
+			if got := post(t, endpoint, "/v1/logs", protobuf, "", logRequest(t, good, bad)); got != 400 {
+				t.Fatal("invalid log ID", got)
+			}
+		}
+		for _, bad := range []*trace.Span{
+			{TraceId: traceID}, {SpanId: spanID},
+			{TraceId: traceID, SpanId: spanID, ParentSpanId: spanID[:1]},
+			{TraceId: make([]byte, 16), SpanId: spanID},
+			{TraceId: traceID, SpanId: make([]byte, 8)},
+		} {
+			spans := &trace.TracesData{ResourceSpans: []*trace.ResourceSpans{{ScopeSpans: []*trace.ScopeSpans{{Spans: []*trace.Span{bad}}}}}}
+			body, err := proto.Marshal(spans)
+			must(t, err)
+			if got := post(t, endpoint, "/v1/traces", protobuf, "", body); got != 400 {
+				t.Fatal("invalid span IDs", got)
+			}
+		}
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", logRequest(t, good)); got != 200 {
+			t.Fatal("valid log", got)
+		}
+		return 2
+	})
+	r := c.check(2, "", "csv", "--fields", "trace_id,span_id", dir)
+	if r.out != "trace_id,span_id\n"+hex.EncodeToString(traceID)+","+hex.EncodeToString(spanID)+"\n" {
+		t.Fatal(r)
+	}
+}
+
+func TestOptionalZeroIDs(t *testing.T) {
+	c := newCLI(t)
+	const id = "abcdef0123456789abcdef0123456789"
+	logsJSON := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[
+		{"traceId":"` + id + `","spanId":"0000000000000000","timeUnixNano":"1"},
+		{"traceId":"00000000000000000000000000000000","timeUnixNano":"2"}]}]}]}`
+	traceID, err := hex.DecodeString(id)
+	must(t, err)
+	dir := c.capture(t, func(_, endpoint string) int {
+		body := logRequest(t, &logs.LogRecord{TraceId: traceID, SpanId: make([]byte, 8), TimeUnixNano: 1},
+			&logs.LogRecord{TraceId: make([]byte, 16), TimeUnixNano: 2})
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", body); got != 200 {
+			t.Fatal("optional IDs rejected a log batch", got)
+		}
+		return 0
+	})
+	for _, run := range []string{dir, c.write(logsJSON, "--format", "otlp-json")} {
+		c.want("", "ts,trace_id,span_id\n1,"+id+",\"\"\n2,\"\",\"\"\n", "csv", "--fields", "ts,trace_id,span_id", run)
+	}
+	spans := `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"` + id + `","spanId":"1234567890abcdef","parentSpanId":"0000000000000000"}]}]}]}`
+	dir = c.write(spans, "--format", "otlp-json")
+	c.want("", "parent_id\n\"\"\n", "csv", "--fields", "parent_id", dir)
+}
+
+func TestOversizedUpload(t *testing.T) {
+	c := newCLI(t)
+	c.capture(t, func(_, endpoint string) int {
+		for _, chunked := range []bool{false, true} {
+			// Some clients finish sending before they look for a response.
+			conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
+			must(t, err)
+			defer closeForTest(t, conn)
+			must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+			req, err := http.NewRequestWithContext(t.Context(), "POST", endpoint+"/v1/logs", bytes.NewReader(make([]byte, 5<<20)))
+			must(t, err)
+			req.Header.Set("Content-Type", protobuf)
+			if chunked {
+				req.ContentLength = -1
+			}
+			must(t, req.Write(conn))
+			resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+			must(t, err)
+			must(t, resp.Body.Close())
+			if resp.StatusCode != 413 {
+				t.Fatal(resp.Status)
+			}
+		}
+		return 2
+	})
+}
+
+func TestFailedSeal(t *testing.T) {
+	c := newCLI(t)
+	dir := c.capture(t, func(dir, endpoint string) int {
+		if post(t, endpoint, "/v1/logs", protobuf, "", observed(3)) != 200 {
+			t.Fatal("export failed")
+		}
+		must(t, os.Mkdir(filepath.Join(dir, "manifest.json.tmp"), 0700))
+		return 2
+	})
+	readFile(t, dir, "incomplete")
+	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manifest after failed close: %v", err)
+	}
+	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"capture":"incomplete"`) {
+		t.Fatal(r)
+	}
+}
+
 func TestRequests(t *testing.T) {
 	c := newCLI(t)
 	wire := observed(42)
@@ -446,6 +636,7 @@ func TestRequests(t *testing.T) {
 			{"/v1/logs", protobuf, "identity", wire, 200},
 			{"/v1/metrics", protobuf, "", nil, 200},
 			{"/v1/logs", "application/json", "", wire, 415},
+			{"/v1/logs", protobuf + "; malformed", "", wire, 415},
 			{"/v1/logs", protobuf, "other", wire, 415},
 			{"/v1/logs", protobuf, "gzip", wire, 400},
 			{"/v1/logs", protobuf, "gzip", compressed(t, large), 413},
@@ -459,7 +650,7 @@ func TestRequests(t *testing.T) {
 		}
 		return 2
 	})
-	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":7`) {
+	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":8`) {
 		t.Fatal(r)
 	}
 	if r := c.check(2, "", "csv", "--fields", "ts,ts_source", dir); r.out != "ts,ts_source\n42,observed\n" {
@@ -480,7 +671,7 @@ func TestMisroutedExports(t *testing.T) {
 		req.Header.Set("Content-Type", protobuf)
 		resp, err := http.DefaultClient.Do(req)
 		must(t, err)
-		resp.Body.Close()
+		must(t, resp.Body.Close())
 		if resp.StatusCode != 405 {
 			t.Fatal(resp.Status)
 		}
@@ -575,11 +766,17 @@ func logRequest(t *testing.T, records ...*logs.LogRecord) []byte {
 func TestReceiverLimits(t *testing.T) {
 	c := newCLI(t)
 	dir := c.capture(t, func(_, endpoint string) int {
-		resp, err := http.Get(endpoint + "/")
-		must(t, err)
-		resp.Body.Close()
-		if resp.StatusCode != 405 {
-			t.Fatal(resp.Status)
+		for _, path := range []string{"/", "/v1/logs", "/v1/traces", "/v1/metrics"} {
+			for _, method := range []string{"GET", "HEAD", "OPTIONS"} {
+				req, err := http.NewRequestWithContext(t.Context(), method, endpoint+path, nil)
+				must(t, err)
+				resp, err := http.DefaultClient.Do(req)
+				must(t, err)
+				must(t, resp.Body.Close())
+				if resp.StatusCode != 405 || resp.Header.Get("Allow") != "POST" {
+					t.Fatal(method, path, resp.Status, resp.Header)
+				}
+			}
 		}
 		for _, enc := range []string{"GZIP", "x-gzip"} {
 			if got := post(t, endpoint, "/v1/logs", protobuf, enc, compressed(t, observed(3))); got != 200 {
@@ -594,6 +791,16 @@ func TestReceiverLimits(t *testing.T) {
 		rows[i] = &logs.LogRecord{TimeUnixNano: 1}
 	}
 	dir = c.capture(t, func(_, endpoint string) int {
+		// A malformed final row must reject the entire batch, even when
+		// the original protobuf fits comfortably within the body limit.
+		for _, bad := range []*logs.LogRecord{
+			{TimeUnixNano: 1 << 63},
+			{Body: &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: strings.Repeat("\x00", 1500000)}}},
+		} {
+			if got := post(t, endpoint, "/v1/logs", protobuf, "", logRequest(t, rows[0], bad)); got != 400 {
+				t.Fatal(got)
+			}
+		}
 		for _, tc := range []struct{ n, status int }{{50000, 200}, {50001, 400}} {
 			if got := post(t, endpoint, "/v1/logs", protobuf, "gzip", compressed(t, logRequest(t, rows[:tc.n]...))); got != tc.status {
 				t.Fatalf("%d records: HTTP %d", tc.n, got)
@@ -649,7 +856,7 @@ func TestExportBudgets(t *testing.T) {
 			if status == 200 {
 				c.write(string(data), "--format", "otlp-json")
 			} else {
-				c.check(2, string(data), "write", "--format", "otlp-json")
+				c.fails("recursion depth", string(data), "write", "--format", "otlp-json")
 			}
 			nested.Values = []*common.AnyValue{{}}
 		}
@@ -778,21 +985,30 @@ func TestWriteFailureIsTerminal(t *testing.T) {
 	}
 }
 
+// A follower outlives the capture callback and has its own deadline.
+func (c cli) follower(timeout time.Duration, args ...string) *exec.Cmd {
+	ctx, cancel := context.WithTimeout(c.t.Context(), timeout)
+	c.t.Cleanup(cancel)
+	return c.command(ctx, args...)
+}
+
 func TestFilteredFollow(t *testing.T) {
 	c := newCLI(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	var follow *exec.Cmd
 	var output bytes.Buffer
 	c.capture(t, func(dir, endpoint string) int {
-		follow = c.command(ctx, "stats", "--follow", "--signal", "span", "--idle-timeout", "300ms", dir)
+		follow = c.follower(5*time.Second, "stats", "--follow", "--signal", "span", "--idle-timeout", "300ms", dir)
 		follow.Stdout, follow.Stderr = &output, &output
-		must(t, follow.Start())
-		for range 16 {
+		startCLI(t, follow)
+		// Keep publishing unselected frames for longer than the idle window.
+		pulse := time.NewTicker(50 * time.Millisecond)
+		defer pulse.Stop()
+		until := time.Now().Add(800 * time.Millisecond)
+		for time.Now().Before(until) {
+			<-pulse.C
 			if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(3)); got != 200 {
 				t.Fatal(got)
 			}
-			time.Sleep(50 * time.Millisecond)
 		}
 		return 0
 	})
@@ -801,30 +1017,117 @@ func TestFilteredFollow(t *testing.T) {
 	}
 }
 
+func TestLiveSnapshot(t *testing.T) {
+	c := newCLI(t)
+	sealed := c.write(span)
+	c.want("", "ts\n"+`{"state":"running","logs":0,"spans":0,"metrics":0,"span_errors":0,"first_ts":null,"last_ts":null}`+"\n",
+		"--", "sh", "-ec", `export DTEL_TEST_ROLE=cli
+		"$DTEL_BIN" slice
+		"$DTEL_BIN" csv --fields ts
+		"$DTEL_BIN" stats`)
+	dir := c.capture(t, func(dir, endpoint string) int {
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(3)); got != 200 {
+			t.Fatal(got)
+		}
+		c.want("", "ts\n3\n", "csv", "--fields", "ts", dir)
+		r := c.check(0, "", `"signal"`)
+		if strings.Count(r.out, "\n") != 2 || !strings.Contains(r.out, span) || !strings.Contains(r.out, `"ts":"3"`) {
+			t.Fatal(r)
+		}
+		for _, paths := range [][]string{{dir, sealed}, {sealed, dir}} {
+			c.want("", `{"state":"running","logs":1,"spans":1,"metrics":0,"span_errors":0,"first_ts":"3","last_ts":"1704067200000000002"}`+"\n",
+				"-f", paths[0], "-f", paths[1], "stats")
+		}
+		bad := runPath(t, c.check(2, row+"\n{", "write"))
+		if got := c.check(2, "", "-f", bad, "-f", dir, "stats"); !strings.Contains(got.out, `"state":"incomplete","logs":2`) {
+			t.Fatal(got)
+		}
+		return 0
+	})
+	if got := c.check(0, "", "stats", dir); !strings.Contains(got.out, `"state":"complete"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestWriteLiveRun(t *testing.T) {
+	c := newCLI(t)
+	dest := t.TempDir()
+	path := filepath.Join(t.TempDir(), "copy.json")
+	source := c.capture(t, func(dir, endpoint string) int {
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(1)); got != 200 {
+			t.Fatal(got)
+		}
+		r := c.check(2, "", "write", "--store", dest, "--report-file", path, dir)
+		copyDir := runPath(t, r)
+		var saved report
+		must(t, json.Unmarshal(readFile(t, filepath.Dir(path), "copy.json"), &saved))
+		if saved.Capture != "incomplete" || saved.Logs != 1 || saved.Directory != copyDir || !strings.Contains(r.diag, "still running") {
+			t.Fatalf("live copy: %+v, %s", saved, r.diag)
+		}
+		readFile(t, copyDir, "incomplete")
+		c.fails("directory is not finalized", "", "stats", copyDir)
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(2)); got != 200 {
+			t.Fatal(got)
+		}
+		return 0
+	})
+	complete := c.write("", "--store", dest, source)
+	c.want("", "ts\n1\n2\n", "csv", "--fields", "ts", complete)
+}
+
+func TestAbandonedWriter(t *testing.T) {
+	c := newCLI(t)
+	cmd := c.follower(10*time.Second, "write")
+	pipe, err := cmd.StdinPipe()
+	must(t, err)
+	stderr, err := cmd.StderrPipe()
+	must(t, err)
+	startCLI(t, cmd)
+	lines := bufio.NewScanner(stderr)
+	if !lines.Scan() {
+		t.Fatalf("no run path: %v", lines.Err())
+	}
+	dir := runPath(t, result{diag: lines.Text()})
+	_, err = fmt.Fprintln(pipe, row+strings.Repeat(" ", 64<<10))
+	must(t, err)
+	c.check(0, "", "slice", "--follow", "--limit", "1", "--idle-timeout", "2s", dir)
+	if r := c.check(0, "", "stats", dir); !strings.Contains(r.out, `"state":"running","logs":1`) {
+		t.Fatal(r)
+	}
+	must(t, cmd.Process.Kill())
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("writer survived SIGKILL")
+	}
+	if r := c.check(2, "", "stats", dir); !strings.Contains(r.out, `"state":"incomplete","logs":1`) {
+		t.Fatal(r)
+	}
+}
+
 func TestLivePublication(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
 	c := newCLI(t)
 	var want strings.Builder
-	want.WriteString("ts\n")
+	_, err := want.WriteString("ts\n")
+	must(t, err)
 	var follow *exec.Cmd
 	var live bytes.Buffer
 	dir := c.capture(t, func(dir, endpoint string) int {
-		follow = c.command(ctx, "slice", "--follow", dir)
+		follow = c.follower(20*time.Second, "slice", "--follow", dir)
 		follow.Stdout = &live
-		must(t, follow.Start())
+		startCLI(t, follow)
 		for i := 1; i <= 40; i++ {
 			if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(byte(i))); got != 200 {
 				t.Fatal(got)
 			}
-			fmt.Fprintln(&want, i)
+			_, err := fmt.Fprintln(&want, i)
+			must(t, err)
 			if i == 1 {
+				c.want("", c.check(0, "", "slice", dir).out, "slice", "--follow", "--limit", "1", dir)
 				if r := c.check(2, "", "report", dir); !strings.Contains(r.diag, "final report is unavailable") {
 					t.Fatal(r)
 				}
 			}
 			if i%4 == 0 {
-				if r := c.check(2, "", "csv", "--fields", "ts", dir); r.out != want.String() {
+				if r := c.check(0, "", "csv", "--fields", "ts", dir); r.out != want.String() {
 					t.Fatal(r)
 				}
 			}
@@ -855,8 +1158,9 @@ func FuzzBatch(f *testing.F) {
 				continue
 			}
 			for _, r := range records {
-				rows.Write(r.Raw)
-				rows.WriteByte('\n')
+				_, err := rows.Write(r.Raw)
+				must(t, err)
+				must(t, rows.WriteByte('\n'))
 			}
 		}
 		if rows.Len() > 0 {
@@ -871,7 +1175,7 @@ func FuzzBatch(f *testing.F) {
 func fuzzSlice(t *testing.T, data []byte) ([]byte, error) {
 	t.Helper()
 	var out bytes.Buffer
-	o := &options{command: "slice", inputs: []string{"-"}, stderr: io.Discard}
+	o := &options{command: "slice", inputs: []string{"-"}}
 	err := execute(t.Context(), o, bytes.NewReader(data), &out)
 	return out.Bytes(), err
 }
@@ -887,13 +1191,19 @@ func TestRejectedRequest(t *testing.T) {
 			want = 2
 		}
 		r := c.check(want, "", "--", os.Args[0], "-test.run=^TestProducer$")
-		if !strings.Contains(r.diag, "rejected=1") || !strings.Contains(r.diag, "1 rejected request") || !strings.Contains(r.diag, "/v1/logs") || !strings.Contains(r.diag, "400") {
+		if !strings.Contains(r.diag, "rejected=1") || !strings.Contains(r.diag, `1 rejected request (HTTP 400 "/v1/logs":`) {
 			t.Fatal(r)
 		}
 		dir := runPath(t, r)
 		if got := c.check(2, "", "-f", dir, "ERROR"); !strings.Contains(got.out, "charge") {
 			t.Fatal(got)
 		}
+	}
+	c.env["DTEL_TEST_EXIT"] = "0"
+	c.env["DTEL_TEST_REJECT"] = "2"
+	r := c.check(2, "", "--", os.Args[0], "-test.run=^TestProducer$")
+	if !strings.Contains(r.diag, `2 rejected requests (first: HTTP 404 "/`+strings.Repeat("x", 95)+`": unknown signal)`) || strings.Contains(r.diag, "hidden") || strings.Contains(r.diag, "secret") {
+		t.Fatal(r.diag)
 	}
 }
 
@@ -903,7 +1213,8 @@ func TestDefaultStore(t *testing.T) {
 	c.env["TMPDIR"] = t.TempDir()
 	unique := filepath.Base(c.env["TMPDIR"]) + strconv.FormatInt(time.Now().UnixNano(), 10)
 	record := strings.Replace(row, "pay", unique, 1)
-	dir := c.write(record)
+	r := c.run(record, "write")
+	dir := runPath(t, r)
 	if filepath.Dir(dir) != "/tmp" {
 		t.Fatal(dir)
 	}
@@ -912,6 +1223,9 @@ func TestDefaultStore(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	if r.code != 0 || r.out != "" {
+		t.Fatal(r)
+	}
 	c.want("", record+"\n", "-f", dir, unique)
 	// Verify default-store lookup without scanning other users' runs.
 	c.want("", record+"\n", "--run-id", filepath.Base(dir), "--service", unique)
@@ -943,14 +1257,27 @@ func TestIndependentWrappers(t *testing.T) {
 	}
 }
 
+func TestChildEnvironment(t *testing.T) {
+	c := newCLI(t)
+	for _, key := range []string{"DTEL_H", "DTEL_HELP", "DTEL_VERSION", "DTEL_F"} {
+		c.env[key] = "keep"
+	}
+	c.env["DTEL_FROM_BATCH"] = "2"
+	c.want("", "keep:keep:keep:keep\n", "--", "sh", "-c", `test -z "$DTEL_FROM_BATCH" && echo "$DTEL_H:$DTEL_HELP:$DTEL_VERSION:$DTEL_F"`)
+}
+
 func TestProgramArguments(t *testing.T) {
 	c := newCLI(t)
-	c.want("", "--help --debug\n", "/bin/echo", "--help", "--debug")
+	echo, err := exec.LookPath("echo")
+	must(t, err)
+	c.want("", "--help --debug\n", echo, "--help", "--debug")
 	c.want("", "a b\n", "echo", "a", "b")
 	c.want("", "", "--", "true")
-	c.want("", "", "/usr/bin/true")
+	path, err := exec.LookPath("true")
+	must(t, err)
+	c.want("", "", path)
 	c.check(143, "", "--", "/bin/sh", "-c", "kill -TERM $$")
-	c.check(2, "", "--", filepath.Join(t.TempDir(), "missing"))
+	c.fails("missing", "", "--", filepath.Join(t.TempDir(), "missing"))
 }
 
 func TestInvalidCLI(t *testing.T) {
@@ -965,6 +1292,13 @@ func TestInvalidCLI(t *testing.T) {
 	bad("Usage")
 	bad("not defined: -unknown", "--unknown")
 	bad("csv requires --fields", "csv")
+	bad("nonempty names", "csv", "--fields", "ts,,body", "-")
+	bad("surrounding whitespace", "csv", "--fields", "ts, body", "-")
+	bad("before the input path", "slice", dir, "--limit", "2")
+	bad("exactly one name", "mark", "a", "b")
+	bad("-f cannot be used", "-f", "run", "--", "true")
+	bad("positive --from-batch", "submit", "--from-batch", "0", dir)
+	bad("--from-batch cannot be used", "stats", "--from-batch", "2")
 	bad("not defined: -dir", "--dir", dir)
 	bad("not defined: -bogus", "slice", "-bogus")
 	bad("full trace ID", "slice", "--trace", "abc")
@@ -1006,7 +1340,7 @@ func TestHelp(t *testing.T) {
 	}
 	for _, entry := range []string{
 		"-- PROGRAM [ARG ...]", "PATTERN", "slice", "csv", "write", "report", "stats", "submit",
-		"mark", "--traceparent", "--run-id ID", "--preserve-otlp", "--endpoint URL", "--follow", "--idle-timeout TIME", "--hooks DIR", "--hook-timeout TIME", "--report-file PATH", "--version",
+		"mark", "--traceparent", "--run-id ID", "--preserve-otlp", "--endpoint URL", "--from-batch N", "--follow", "--idle-timeout DURATION", "--hooks DIR", "--hook-timeout DURATION", "--report-file PATH", "--version",
 		"--store ROOT", "--debug", "-h, --help", "-f, --input PATH",
 		"--signal LIST", "--service NAME", "--trace ID", "--from TIME", "--to TIME",
 		"--limit N", "--regexp PATTERN", "--fields LIST", "--format FORMAT",
@@ -1020,6 +1354,8 @@ func TestHelp(t *testing.T) {
 	for _, args := range [][]string{{"-h"}, {"slice", "--help"}, {"csv", "--help"}, {"write", "--help"}} {
 		c.want("", r.out, args...)
 	}
+	c.env["DTEL_F"], c.env["DTEL_H"] = "foo", "bar"
+	c.want("", "foobar", "--", "/bin/sh", "-c", `printf %s "$DTEL_F$DTEL_H"`)
 	c.env["DTEL_HELP"] = "true"
 	c.env["DTEL_VERSION"] = "true"
 	c.check(7, "", "--", "/bin/sh", "-c", "exit 7")
@@ -1052,15 +1388,15 @@ func TestPipeErrors(t *testing.T) {
 	c := newCLI(t)
 	read, write, err := os.Pipe()
 	must(t, err)
-	read.Close()
-	defer write.Close()
+	must(t, read.Close())
+	defer closeForTest(t, write)
 	// A pipe with no reader is normal. Other output errors must fail.
 	bad, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
 	if err != nil {
 		bad, err = os.Open(os.DevNull)
 	}
 	must(t, err)
-	defer bad.Close()
+	defer closeForTest(t, bad)
 	dir := c.write(row)
 	c.stdout = write
 	if r := c.check(2, "{", "stats", "-"); !strings.Contains(r.diag, "line 1") {
@@ -1073,13 +1409,16 @@ func TestPipeErrors(t *testing.T) {
 		c.stdout = write
 		c.check(0, row, args...)
 		c.stdout = bad
-		c.check(2, row, args...)
+		c.fails("write /dev/stdout", row, args...)
 	}
+	// A quoted field larger than bufio's buffer fails during Append.
+	large := strings.Replace(row, "pay", strings.Repeat("x", 8192)+",y", 1)
+	c.fails("write /dev/stdout", large, "csv", "--fields", "service", "-")
 }
 
 func TestReleaseInputs(t *testing.T) {
 	c := newCLI(t)
-	c.check(2, "", "--regexp", "--", "true")
+	c.fails("flag needs an argument", "", "--regexp", "--", "true")
 	c.want(row, "", "--regexp=--", "-f", "-")
 	cmd := c.command(t.Context(), "--store", "--", "true")
 	cmd.Dir = t.TempDir()
@@ -1098,7 +1437,7 @@ func TestReleaseInputs(t *testing.T) {
 	if got := c.check(0, "", "-f", dir, "&&.*<nil>"); got.out == "" {
 		t.Fatal("literal regexp did not match")
 	}
-	c.check(2, strings.Replace(input, "abcdef0123456789abcdef0123456789", "bad", 1), "write", "--format", "otlp-json")
+	c.fails("invalid OTLP trace_id", strings.Replace(input, "abcdef0123456789abcdef0123456789", "bad", 1), "write", "--format", "otlp-json")
 	if r := c.check(2, "", "write", filepath.Join(t.TempDir(), "missing.ndjson")); strings.Contains(r.diag, "dtel: "+c.env["DTEL_STORE"]) {
 		t.Fatal("allocated archive before opening input")
 	}
@@ -1114,6 +1453,9 @@ func TestScan(t *testing.T) {
 		strings.Replace(row, `"attr"`, `"ignored"`, 1),
 		strings.Replace(row, `"1704067200000000001"`, "1", 1),
 		strings.Replace(row, "1704067200000000001", "overflow", 1),
+		strings.Replace(row, "1704067200000000001", "007", 1),
+		strings.Replace(row, "1704067200000000001", "+7", 1),
+		strings.Replace(row, "signal", "SIGNAL", 1),
 		strings.Replace(row, "pay", "\xff", 1),
 	} {
 		if got := c.check(2, bad, "slice", "-"); got.out != "" || !strings.Contains(got.diag, "line 1") {
@@ -1126,9 +1468,11 @@ func TestScan(t *testing.T) {
 	if got := c.check(2, row+"\ninvalid", "slice", "-"); got.out != row+"\n" || !strings.Contains(got.diag, "line 2") {
 		t.Fatal(got)
 	}
+	shadow := strings.Replace(row, `"signal":"log"`, `"signal":"log","SIGNAL":"span","SERVICE":"other"`, 1)
+	c.want(shadow, "signal,service\nlog,pay\n", "csv", "--fields", "signal,service", "--signal", "log", "-")
 	c.want(row, "", "slice", "--trace", strings.Repeat("b", 32), "-")
 	c.want(row, "", "slice", "--from", timestamp(1), "--to", timestamp(1), "-")
-	c.check(2, row, "slice", "--from", timestamp(2), "--to", timestamp(1), "-")
+	c.fails("from exceeds to", row, "slice", "--from", timestamp(2), "--to", timestamp(1), "-")
 }
 
 func TestLineSize(t *testing.T) {
@@ -1225,6 +1569,8 @@ func TestArchive(t *testing.T) {
 		if string(out) != all {
 			t.Fatal("independent decoder disagrees")
 		}
+	} else {
+		t.Log("skipping independent archive check, zstd unavailable")
 	}
 	checkWindow := func() {
 		t.Helper()
@@ -1248,7 +1594,7 @@ func TestArchive(t *testing.T) {
 	corrupt[0] ^= 1
 	must(t, os.WriteFile(path, corrupt, 0600))
 	checkWindow()
-	c.check(2, "", "slice", dir)
+	c.fails("frame at 0", "", "slice", dir)
 	last := binary.LittleEndian.Uint64(idx[2*entry:])
 	for _, cut := range []int{len(data) - 1, int(last), 0} {
 		must(t, os.WriteFile(path, data[:cut], 0600))
@@ -1261,12 +1607,16 @@ func TestArchive(t *testing.T) {
 		}
 	}
 	must(t, os.Remove(path))
-	c.check(2, "", "slice", dir)
+	c.fails("logs.ndjson.zst", "", "slice", dir)
 
 	// A reader of an unsealed run can only see complete index entries.
 	must(t, os.WriteFile(path, data, 0600))
 	must(t, os.Remove(filepath.Join(dir, "manifest.json")))
-	must(t, os.Truncate(index, entry+6))
+	damaged = bytes.Clone(idx)
+	damaged[entry-1] ^= 1 // Only the CRC is wrong.
+	must(t, os.WriteFile(index, damaged, 0600))
+	c.fails("bad index at data offset 0", "", "slice", dir)
+	must(t, os.WriteFile(index, idx[:entry+6], 0600))
 	if got := c.check(2, "", "slice", dir); got.out != first {
 		t.Fatal("unpublished tail visible")
 	}
@@ -1279,7 +1629,8 @@ func TestIndexedMatchesIndependentOracle(t *testing.T) {
 	var times [3000]int64
 	for i := range times {
 		times[i] = rng.Int64N(1000)
-		fmt.Fprintln(&input, record("log", times[i], []string{"a", "b"}[i%2]))
+		_, err := fmt.Fprintln(&input, record("log", times[i], []string{"a", "b"}[i%2]))
+		must(t, err)
 	}
 	dir := c.write(input.String())
 	if len(readFile(t, dir, "logs.idx")) <= 32 {
@@ -1304,7 +1655,7 @@ func TestIndexedMatchesIndependentOracle(t *testing.T) {
 
 func TestPartialImport(t *testing.T) {
 	c := newCLI(t)
-	c.check(2, row+"\n{", "write")
+	c.fails("line 2", row+"\n{", "write")
 	r := c.check(2, "", "slice")
 	if r.out != row+"\n" || !strings.Contains(r.diag, "directory is not finalized") {
 		t.Fatal(r)
@@ -1321,7 +1672,7 @@ func TestMissingInput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rows.ndjson")
 	must(t, os.WriteFile(path, []byte(row), 0600))
 	missing := path + ".missing"
-	c.check(2, "", "-f", path, "-f", missing, "write")
+	c.fails(missing, "", "-f", path, "-f", missing, "write")
 	entries, err := os.ReadDir(c.env["DTEL_STORE"])
 	must(t, err)
 	if len(entries) != 0 {
@@ -1330,6 +1681,24 @@ func TestMissingInput(t *testing.T) {
 	if r := c.check(2, "", "report", missing); strings.Contains(r.diag, "stats") || !strings.Contains(r.diag, missing) {
 		t.Fatal(r)
 	}
+}
+
+func TestPrivateStoreDirectories(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	c := newCLI(t)
+	dir := c.write(row)
+	private := filepath.Join(c.env["DTEL_STORE"], "private")
+	must(t, os.Mkdir(private, 0000))
+	t.Cleanup(func() { must(t, os.Chmod(private, 0700)) })
+	c.want("", row+"\n", "pay")
+	c.check(0, "", "report")
+	c.fails("permission denied", "", "slice", private)
+	must(t, os.Chmod(dir, 0000))
+	t.Cleanup(func() { must(t, os.Chmod(dir, 0700)) })
+	c.fails("permission denied", "", "pay")
+	c.fails("permission denied", "", "report")
 }
 
 func TestInputs(t *testing.T) {
@@ -1411,8 +1780,8 @@ func TestSignalAndService(t *testing.T) {
 	c.want("", span+"\n", "-f", dir, "--signal", "log,span", "--service", "auth")
 	c.want("", "signal,service\nlog,pay\nlog,pay\n", "csv", "--fields", "signal,service", dir)
 	c.want("", "sig,svc\nlog,pay\nlog,pay\n", "csv", "--fields", "sig,svc", dir)
-	c.check(2, "", "--sig", "log")
-	c.check(2, "", "--svc", "pay")
+	c.fails("not defined: -sig", "", "--sig", "log")
+	c.fails("not defined: -svc", "", "--svc", "pay")
 }
 
 func TestEnvironment(t *testing.T) {
@@ -1476,6 +1845,9 @@ func TestCSV(t *testing.T) {
 	delete(c.env, "DTEL_STORE")
 	c.want(row, "nil,missing,body\n\"\",\"\",\"a,\"\"b\"\"\nc\"\n", "csv", "--fields", "nil,missing,body", "-")
 	c.want(row, "missing\n\"\"\n", "csv", "--fields", "missing", "-")
+	raw := `{"v":1,"ts":"1","signal":"log","res":{},"attr":{},"a":"=1+1","b":"+1","c":-1,"d":"@sum","e":"a\u0000b"}`
+	c.want(raw, "a,b,c,d,e\n=1+1,+1,-1,@sum,a\x00b\n", "csv", "--fields", "a,b,c,d,e", "-")
+	c.want(strings.Replace(row, `"pay"`, `"\\."`, 1), "service\n\"\\.\"\n", "csv", "--fields", "service", "-")
 	text := c.check(0, row+"\n"+span, "csv", "--fields", "service,body,id,attr,nil,missing").out
 	records, err := csv.NewReader(strings.NewReader(text)).ReadAll()
 	must(t, err)
@@ -1538,10 +1910,16 @@ func TestOTLPJSON(t *testing.T) {
 	const id = "abcdef0123456789abcdef0123456789"
 	const trace = `{"resourceSpans":[{"scopeSpans":[{"spans":[
 		{"name":"charge","traceId":"abcdef0123456789abcdef0123456789","spanId":"1234567890abcdef","startTimeUnixNano":"10","endTimeUnixNano":"15"},
-		{"name":"refund","startTimeUnixNano":"15","endTimeUnixNano":"20"}]}]}]}`
+		{"name":"refund","traceId":"abcdef0123456789abcdef0123456789","spanId":"1234567890abcdee","startTimeUnixNano":"15","endTimeUnixNano":"20"}]}]}]}`
 	const metric = `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"orders","gauge":{"dataPoints":[{"timeUnixNano":"16","asInt":"9007199254740993"}]}}]}]}]}`
 	c := newCLI(t)
 	c.env["DTEL_FORMAT"] = "otlp-json"
+	c.fails("span requires trace_id and span_id", strings.Replace(trace, id, strings.Repeat("0", 32), 1), "write")
+	c.fails("span requires trace_id and span_id", strings.Replace(trace, id, "", 1), "write")
+	snake := c.write(strings.Replace(trace, "resourceSpans", "resource_spans", 1))
+	c.want("", "name\ncharge\nrefund\n", "csv", "--fields", "name", snake)
+	c.fails("duplicate OTLP JSON field", `{"resourceLogs":[],"resourceLogs":[]}`, "write")
+	c.fails("single OTLP signal array", `{"resourceLogs":[],"resource_logs":[]}`, "write")
 	dir := c.write(trace, "--limit", "1")
 	c.want("", "name,span_id,trace_id,duration_ns\ncharge,1234567890abcdef,"+id+",5\n", "csv", "--fields", "name,span_id,trace_id,duration_ns", dir)
 	path := filepath.Join(t.TempDir(), "metrics.json")
@@ -1556,11 +1934,29 @@ func TestOTLPJSON(t *testing.T) {
 			t.Fatal("sealed invalid input")
 		}
 	}
-	c.check(2, "", "write", "--format", "invalid")
+	c.fails("expected --format", "", "write", "--format", "invalid")
+}
+
+func TestWatcherFailure(t *testing.T) {
+	c := newCLI(t)
+	c.env["DTEL_TEST_WATCHER_FAILURE"] = "1"
+	path := filepath.Join(t.TempDir(), "job.json")
+	r := c.check(2, "", "--report-file", path, "--", "true")
+	if !strings.Contains(r.diag, "process supervision") {
+		t.Fatal(r)
+	}
+	saved, err := os.ReadFile(path)
+	must(t, err)
+	if !bytes.Contains(saved, []byte(`"supervision_failed":true`)) || !bytes.Contains(saved, []byte(`"exit_code":0`)) {
+		t.Fatal(string(saved))
+	}
+	c.want("", string(saved), "report", runPath(t, r))
 }
 
 func TestReports(t *testing.T) {
 	c := newCLI(t)
+	echo, err := exec.LookPath("echo")
+	must(t, err)
 	for _, code := range []int{0, 17} {
 		copyPath := filepath.Join(t.TempDir(), "job.json")
 		r := c.check(code, "", "--report-file", copyPath, "--", "/bin/sh", "-c", fmt.Sprintf("exit %d", code))
@@ -1576,16 +1972,19 @@ func TestReports(t *testing.T) {
 		}
 		c.want("", string(b), "report", dir)
 		for _, target := range []string{copyPath, filepath.Join(t.TempDir(), "missing", "job.json")} {
-			if bad := c.check(2, "", "--report-file", target, "--", "/bin/echo", "ran"); bad.out != "" {
+			if bad := c.check(2, "", "--report-file", target, "--", echo, "ran"); bad.out != "" {
 				t.Fatal("ran workload with unusable report path")
 			}
 		}
-		got, _ := os.ReadFile(copyPath)
+		got, err := os.ReadFile(copyPath)
+		must(t, err)
 		if !bytes.Equal(b, got) {
 			t.Fatal("overwrote a report")
 		}
 	}
-	dir := c.write(row + "\n" + span)
+	copyPath := filepath.Join(t.TempDir(), "import.json")
+	dir := c.write(row+"\n"+span, "--report-file", copyPath)
+	c.want("", string(readFile(t, filepath.Dir(copyPath), "import.json")), "report", dir)
 	if got := c.check(0, "", "report", dir).out; !strings.Contains(got, `"logs":1,"spans":1`) || !strings.Contains(got, `"exit_code":null`) {
 		t.Fatal(got)
 	}
@@ -1633,12 +2032,13 @@ func TestLoadProducer(t *testing.T) {
 	for i := 0; i < n; i += len(batch) {
 		resp, err := http.Post(os.Getenv("DTEL_ENDPOINT")+"/v1/logs", "application/x-protobuf", bytes.NewReader(body))
 		must(t, err)
-		resp.Body.Close()
+		must(t, resp.Body.Close())
 		if resp.StatusCode != 200 {
 			t.Fatal(resp.Status)
 		}
 	}
-	fmt.Println(time.Now().UnixNano())
+	_, err = fmt.Println(time.Now().UnixNano())
+	must(t, err)
 	os.Exit(0)
 }
 
@@ -1695,6 +2095,7 @@ func TestShutdown(t *testing.T) {
 	}{
 		{"pre-start", syscall.SIGTERM, 0, 143}, {"after-exit", syscall.SIGTERM, 7, 7},
 		{"after-exit", syscall.SIGTERM, 0, 143},
+		{"after-exit", syscall.SIGINT, 0, 130}, {"after-exit", syscall.SIGQUIT, 0, 131},
 		{"workload", syscall.SIGHUP, 129, 129}, {"workload", syscall.SIGINT, 130, 130}, {"workload", syscall.SIGTERM, 143, 143},
 	} {
 		t.Run(tc.phase+"-"+tc.sig.String()+"-"+strconv.Itoa(tc.child), func(t *testing.T) {
@@ -1703,8 +2104,9 @@ func TestShutdown(t *testing.T) {
 			defer cancel()
 			hooks := t.TempDir()
 			c.env["READY"] = filepath.Join(hooks, "ready")
-			const wait = `trap 'exit 130' INT
+			const wait = `trap 'echo trapped-INT >&2; exit 130' INT
 trap 'exit 143' TERM
+trap 'echo trapped-QUIT >&2; exit 131' QUIT
 trap 'exit 129' HUP
 : > "$READY"
 i=0
@@ -1715,32 +2117,39 @@ while [ "$i" -lt 80 ]; do sleep 0.05; i=$((i+1)); done`
 			} else {
 				must(t, os.WriteFile(filepath.Join(hooks, tc.phase), []byte("#!/bin/sh\n"+wait+"\n"), 0700))
 			}
-			copy := filepath.Join(hooks, "job.json")
-			cmd := c.command(ctx, "--hooks", hooks, "--report-file", copy, "--", "/bin/sh", "-c", program)
+			reportPath := filepath.Join(hooks, "job.json")
+			cmd := c.command(ctx, "--hooks", hooks, "--report-file", reportPath, "--", "/bin/sh", "-c", program)
 			cmd.Stdin = strings.NewReader("")
 			var diag bytes.Buffer
 			cmd.Stderr = &diag
-			must(t, cmd.Start())
+			startCLI(t, cmd)
 			for {
 				if _, err := os.Stat(c.env["READY"]); err == nil {
 					break
 				}
 				if ctx.Err() != nil {
-					cmd.Wait()
-					t.Fatal("phase did not start", diag.String())
+					err := cmd.Wait()
+					t.Fatal("phase did not start", err, diag.String())
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
 			must(t, cmd.Process.Signal(tc.sig))
 			err := cmd.Wait()
+			if tc.phase == "after-exit" && tc.sig != syscall.SIGTERM && !strings.Contains(diag.String(), "trapped-") {
+				t.Fatal("hook missed the signal", diag.String())
+			}
 			if cmd.ProcessState.ExitCode() != tc.code {
 				t.Fatalf("got %v, want exit %d: %s", err, tc.code, diag.String())
 			}
 			var r struct {
 				Directory, Capture string
 				Exit               *int `json:"exit_code"`
+				Signal             int  `json:"interrupted_by"`
 			}
 			must(t, json.Unmarshal(readFile(t, hooks, "job.json"), &r))
+			if r.Signal != int(tc.sig) {
+				t.Fatalf("report signal %d, want %d", r.Signal, tc.sig)
+			}
 			if tc.phase == "pre-start" {
 				if r.Exit != nil || r.Capture != "incomplete" {
 					t.Fatal(r)
@@ -1758,23 +2167,19 @@ while [ "$i" -lt 80 ]; do sleep 0.05; i=$((i+1)); done`
 
 // Start the real wrapper in a new session and wait for its workload to
 // announce readiness before sending a signal.
-func (c cli) ready(t *testing.T, program string, ignoreSignals bool) (*exec.Cmd, string, string) {
+func (c cli) ready(t *testing.T, program string) (*exec.Cmd, string, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
 	cmd := c.command(ctx, "--", "/bin/sh", "-c", program)
-	if ignoreSignals {
-		cmd.Args = append([]string{"/bin/sh", "-c", `trap '' HUP INT; exec "$@"`, "sh"}, cmd.Args...)
-		cmd.Path = "/bin/sh"
-	}
 	out, err := cmd.StdoutPipe()
 	must(t, err)
-	cmd.Stderr = os.Stderr
-	must(t, cmd.Start())
+	cmd.Stderr = new(bytes.Buffer)
+	startCLI(t, cmd)
 	scan := bufio.NewScanner(out)
 	if !scan.Scan() {
-		cmd.Wait()
-		t.Fatalf("no readiness message: %v", scan.Err())
+		err := cmd.Wait()
+		t.Fatalf("no readiness message: %v: %v: %s", err, scan.Err(), cmd.Stderr)
 	}
 	dir, endpoint, ok := strings.Cut(scan.Text(), " ")
 	if !ok || !strings.HasPrefix(endpoint, "http://") || filepath.Dir(dir) != c.env["DTEL_STORE"] {
@@ -1788,10 +2193,17 @@ const readyLine = `echo "$DTEL_DIR $DTEL_ENDPOINT"`
 func TestGroupShutdown(t *testing.T) {
 	c := newCLI(t)
 	cmd, dir, _ := c.ready(t, `(
-		trap 'sleep 0.15; echo done > "$DTEL_DIR/cleanup"; exit 0' TERM
+		trap '
+			# Wait for the main shell to exit before finishing the last batch.
+			while kill -0 "$$" 2>/dev/null; do sleep 0.02; done
+			sleep 0.3
+			test ! -f "$DTEL_DIR/manifest.json" && echo done > "$DTEL_DIR/cleanup"
+			exit 0
+		' TERM
 		`+readyLine+`
-		sleep 0.3
-	) & wait`, false)
+		exec >/dev/null 2>&1
+		while :; do sleep 0.1; done
+	) & wait`)
 	must(t, cmd.Process.Signal(syscall.SIGTERM))
 	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 143 {
 		t.Fatal(err)
@@ -1801,12 +2213,47 @@ func TestGroupShutdown(t *testing.T) {
 	}
 }
 
+func TestKilledDescendant(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t)
+	// Only the descendant keeps stdout open after dtel exits. Its read
+	// on fd 3 lets the test release it even if the group kill is broken.
+	input, hold, err := os.Pipe()
+	must(t, err)
+	defer closeForTest(t, hold)
+	rd, output, err := os.Pipe()
+	must(t, err)
+	defer closeForTest(t, rd)
+	cmd := c.follower(12*time.Second, "--", "/bin/sh", "-c", `
+		trap 'exit 0' TERM
+		exec 3<&0
+		(trap "" TERM; echo ready; read -r line <&3) &
+		wait`)
+	cmd.Stdin, cmd.Stdout = input, output
+	startCLI(t, cmd)
+	must(t, errors.Join(input.Close(), output.Close()))
+	must(t, rd.SetReadDeadline(time.Now().Add(5*time.Second)))
+	lines := bufio.NewScanner(rd)
+	if !lines.Scan() || lines.Text() != "ready" {
+		t.Fatal("descendant did not start", lines.Err())
+	}
+	start := time.Now()
+	must(t, cmd.Process.Signal(syscall.SIGTERM))
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 143 || time.Since(start) < 5*time.Second {
+		t.Fatal("group grace period", err, time.Since(start))
+	}
+	must(t, rd.SetReadDeadline(time.Now().Add(time.Second)))
+	if lines.Scan() || lines.Err() != nil {
+		t.Fatal("descendant survived group shutdown", lines.Err())
+	}
+}
+
 func TestForcedShutdown(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		t.Run(fmt.Sprint("second=", force), func(t *testing.T) {
 			t.Parallel()
 			c := newCLI(t)
-			cmd, dir, _ := c.ready(t, `trap 'trap "" TERM; : > "$DTEL_DIR/stopping"' TERM; `+readyLine+`; while :; do sleep 0.02; done`, false)
+			cmd, dir, _ := c.ready(t, `trap 'trap "" TERM; : > "$DTEL_DIR/stopping"' TERM; `+readyLine+`; while :; do sleep 0.02; done`)
 			start := time.Now()
 			must(t, cmd.Process.Signal(syscall.SIGTERM))
 			if force {
@@ -1830,7 +2277,8 @@ func TestForcedShutdown(t *testing.T) {
 
 func TestIgnoredSignals(t *testing.T) {
 	c := newCLI(t)
-	cmd, dir, _ := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/finish" ]; do sleep 0.02; done`, true)
+	c.env["DTEL_TEST_IGNORE_SIGNALS"] = "1"
+	cmd, dir, _ := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/finish" ]; do sleep 0.02; done`)
 	must(t, cmd.Process.Signal(syscall.SIGHUP))
 	must(t, cmd.Process.Signal(os.Interrupt))
 	must(t, os.WriteFile(filepath.Join(dir, "finish"), nil, 0600))
@@ -1840,11 +2288,12 @@ func TestIgnoredSignals(t *testing.T) {
 func TestDrainTimeout(t *testing.T) {
 	t.Parallel()
 	c := newCLI(t)
-	cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`, false)
+	cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`)
 	pendingExport(t, endpoint)
+	start := time.Now()
 	must(t, os.WriteFile(filepath.Join(dir, "exit"), nil, 0600))
-	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 2 {
-		t.Fatalf("drain timeout: %v", err)
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 2 || time.Since(start) < 5*time.Second || !strings.Contains(fmt.Sprint(cmd.Stderr), "draining exports: context deadline exceeded") {
+		t.Fatalf("drain after %s: %v: %s", time.Since(start), err, cmd.Stderr)
 	}
 	readFile(t, dir, "incomplete")
 	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"capture":"incomplete"`) || !strings.Contains(r.out, `"exit_code":0`) {
@@ -1865,7 +2314,7 @@ sleep 0.1
 echo done > "$DTEL_DIR/finished"
 `), 0700))
 			}
-			cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`, false)
+			cmd, dir, endpoint := c.ready(t, readyLine+`; while [ ! -f "$DTEL_DIR/exit" ]; do sleep 0.02; done`)
 			// Hold a real export open until the listening socket has closed.
 			addr := strings.TrimPrefix(endpoint, "http://")
 			finish := pendingExport(t, endpoint)
@@ -1875,7 +2324,7 @@ echo done > "$DTEL_DIR/finished"
 				if err != nil {
 					break
 				}
-				tmp.Close()
+				must(t, tmp.Close())
 				time.Sleep(10 * time.Millisecond)
 			}
 			must(t, cmd.Process.Signal(syscall.SIGTERM))
@@ -1921,7 +2370,7 @@ while :; do sleep 0.05; done
 			cmd := c.command(ctx, "--hooks", hooks, "--hook-timeout", "30s", "--", "/bin/sh", "-c", fmt.Sprint("exit ", tc.child))
 			stderr, err := cmd.StderrPipe()
 			must(t, err)
-			must(t, cmd.Start())
+			startCLI(t, cmd)
 			lines := bufio.NewScanner(stderr)
 			var stopping bool
 			for lines.Scan() {
@@ -1942,7 +2391,7 @@ while :; do sleep 0.05; done
 			}
 			var r report
 			must(t, json.Unmarshal([]byte(c.check(0, "", "report").out), &r))
-			if r.Exit == nil || *r.Exit != tc.child || r.Capture != "complete" || r.HookFailed != tc.force {
+			if r.Exit == nil || *r.Exit != tc.child || r.Capture != "complete" || r.HookFailed != tc.force || r.InterruptedBy != int(syscall.SIGTERM) {
 				t.Fatalf("unexpected report: %+v", r)
 			}
 		})
@@ -1956,40 +2405,96 @@ func TestRedirectedTerminal(t *testing.T) {
 	}
 	c := newCLI(t)
 	c.env["TEST_EXE"] = os.Args[0]
-	const run = `exec "$TEST_EXE" -- /bin/sh -c "$PROGRAM" </dev/null`
+	c.env["TTY_READY"] = filepath.Join(t.TempDir(), "ready")
+	const invoke = `"$TEST_EXE" -- /bin/sh -c "$PROGRAM" </dev/null`
+	const run = "exec " + invoke
 	hooks := t.TempDir()
 	c.env["DTEL_HOOKS"] = hooks
-	must(t, os.WriteFile(filepath.Join(hooks, "after-exit"), []byte("#!/bin/sh\necho hook-finished\n"), 0700))
-	for _, tc := range []struct{ program, want string }{
-		{`read -r word < /dev/tty && echo "tty=$word"`, "tty=hello"},
-		{`trap 'echo caught; exit 0' INT; kill -INT "$PPID"; while :; do sleep 0.02; done`, "caught"},
-		{`trap 'echo caught-group; sleep 0.15; exit 0' INT; kill -INT 0`, "caught-group"},
+	must(t, os.WriteFile(filepath.Join(hooks, "after-exit"), []byte(`#!/bin/sh
+if [ "$PROGRAM" = "echo terminal-exit" ]; then
+    trap 'echo interrupted-hook; exit 9' INT
+    kill -INT "$PPID"
+    sleep 0.1
+fi
+echo hook-finished
+`), 0700))
+	for _, tc := range []struct {
+		program, want string
+		code          int
+	}{
+		{`: > "$TTY_READY"; read -r word < /dev/tty && echo "tty=$word"`, "tty=hello", 0},
+		{`trap 'echo caught; exit 0' INT; kill -INT "$PPID"; while :; do sleep 0.02; done`, "caught", 130},
+		{`trap 'echo caught-group; sleep 0.15; exit 0' INT; kill -INT 0`, "caught-group", 130},
+		{`trap 'echo caught-quit; exit 0' QUIT; kill -QUIT "$PPID"; while :; do sleep 0.02; done`, "caught-quit", 131},
+		{`trap 'echo caught-term; exit 0' TERM; kill -TERM "$PPID"; while :; do sleep 0.02; done`, "caught-term", 143},
+		{`trap 'echo caught-hup; exit 0' HUP; kill -HUP "$PPID"; while :; do sleep 0.02; done`, "caught-hup", 129},
+		{`trap "" INT TERM; echo forcing; kill -INT "$PPID"; sleep 0.1; kill -TERM "$PPID"; exec sleep 15`, "forcing", 137},
+		{`trap 'echo term-second; kill -TERM "$PPID"; exec sleep 7' TERM; kill -TERM "$PPID"; while :; do sleep 0.02; done`, "term-second", 137},
+		{`trap "" TERM; echo term-deadline; kill -TERM "$PPID"; exec sleep 7`, "term-deadline", 137},
+		{"echo terminal-exit", "terminal-exit", 130},
 	} {
 		c.env["PROGRAM"] = tc.program
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		cmd := c.command(ctx)
 		cmd.Path = script
+		var status string
 		switch runtime.GOOS {
-		case "darwin":
+		case "darwin", "freebsd":
 			cmd.Args = []string{script, "-q", "/dev/null", "/bin/sh", "-c", run}
 		case "linux":
 			cmd.Args = []string{script, "-qec", run, "/dev/null"}
+		case "netbsd", "openbsd":
+			// script(1) can lose the command's exit code. Save it in the
+			// shell, which must also survive the group interrupt case.
+			status = filepath.Join(t.TempDir(), "exit")
+			cmd.Env = append(cmd.Env, "TEST_STATUS="+status)
+			command := `trap : INT; ` + invoke + `; echo $? > "$TEST_STATUS"`
+			if runtime.GOOS == "openbsd" {
+				// With a pipe as stdin, OpenBSD script starts the PTY at 0 baud.
+				command = "stty 9600 sane min 1 time 0 || exit 1; " + command
+			}
+			cmd.Args = []string{script, "-c", command, "/dev/null"}
 		default:
 			cancel()
 			t.Skip("unsupported script syntax")
 		}
-		cmd.WaitDelay = time.Second
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		input, err := cmd.StdinPipe()
 		must(t, err)
-		must(t, cmd.Start())
-		_, err = io.WriteString(input, "hello\n")
-		must(t, err)
+		start := time.Now()
+		startCLI(t, cmd)
+		if tc.want == "tty=hello" {
+			// script may flush input while initializing the terminal.
+			for {
+				if _, err := os.Stat(c.env["TTY_READY"]); err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			_, err = io.WriteString(input, "hello\n")
+			must(t, err)
+		}
 		err = cmd.Wait()
 		cancel()
-		if (err != nil && cmd.ProcessState.ExitCode() != 130) || strings.Count(out.String(), tc.want) != 1 || !strings.Contains(out.String(), "hook-finished") {
-			t.Fatalf("terminal %q: %v: %s", tc.program, err, &out)
+		code := cmd.ProcessState.ExitCode()
+		if status != "" && err == nil {
+			data, readErr := os.ReadFile(status)
+			must(t, readErr)
+			code, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			must(t, err)
+		}
+		if tc.want == "term-second" && time.Since(start) >= 5*time.Second {
+			t.Fatalf("second terminal signal did not force a stop: %s", &out)
+		}
+		if (tc.want == "caught" || tc.want == "caught-quit" || tc.want == "term-deadline") && time.Since(start) < 5*time.Second {
+			t.Fatalf("terminal signal forwarded without a grace period: %s", &out)
+		}
+		if code != tc.code || strings.Count(out.String(), tc.want) != 1 || !strings.Contains(out.String(), "hook-finished") {
+			t.Fatalf("terminal %q: exit %d, want %d: %v: %s", tc.program, code, tc.code, err, &out)
 		}
 	}
 }
@@ -2011,11 +2516,11 @@ echo "$DTEL_DIR"
 exec sleep 5`)
 	rd, wr, err := os.Pipe()
 	must(t, err)
-	defer rd.Close()
+	defer closeForTest(t, rd)
 	cmd.Stderr = wr
 	out, err := cmd.StdoutPipe()
 	must(t, err)
-	must(t, cmd.Start())
+	startCLI(t, cmd)
 	must(t, wr.Close())
 	line, err := bufio.NewReader(out).ReadString('\n')
 	must(t, err)
@@ -2025,7 +2530,7 @@ exec sleep 5`)
 	}
 	defer func() { // Release an orphaned follower even on a regression.
 		if _, err := os.Stat(filepath.Join(dir, "incomplete")); os.IsNotExist(err) {
-			os.WriteFile(filepath.Join(dir, "incomplete"), nil, 0600)
+			must(t, os.WriteFile(filepath.Join(dir, "incomplete"), nil, 0600))
 		}
 	}()
 	must(t, syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL))
@@ -2036,7 +2541,7 @@ exec sleep 5`)
 	if diag, err := io.ReadAll(rd); err != nil {
 		t.Fatalf("surviving process: %v: %s", err, diag)
 	}
-	c.check(2, "", "stats", "--follow", "--idle-timeout", "500ms", dir)
+	c.fails("directory is not finalized", "", "stats", "--follow", "--idle-timeout", "500ms", dir)
 	readFile(t, dir, "incomplete")
 }
 
@@ -2045,7 +2550,7 @@ func TestClosedDiagnostics(t *testing.T) {
 	rd, wr, err := os.Pipe()
 	must(t, err)
 	must(t, rd.Close())
-	defer wr.Close()
+	defer closeForTest(t, wr)
 	cmd := c.command(t.Context(), "--debug", "--", "/bin/sh", "-c", "exit 7")
 	cmd.Stderr = wr
 	if err := cmd.Run(); cmd.ProcessState.ExitCode() != 7 {
@@ -2061,14 +2566,24 @@ func TestQuietReceiver(t *testing.T) {
 	var conn net.Conn
 	defer func() {
 		if conn != nil {
-			conn.Close()
+			closeForTest(t, conn)
 		}
 	}()
 	dir := c.capture(t, func(_, endpoint string) int {
 		var err error
 		conn, err = net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
 		must(t, err)
-		time.Sleep(50 * time.Millisecond)
+		must(t, conn.SetDeadline(time.Now().Add(4*time.Second)))
+		_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		must(t, err)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		must(t, err)
+		_, err = io.Copy(io.Discard, resp.Body)
+		must(t, err)
+		must(t, resp.Body.Close())
+		if resp.StatusCode != 405 || resp.Close {
+			t.Fatal("expected an idle keep-alive connection", resp.Status)
+		}
 		return 0
 	})
 	c.want("", "", "slice", dir)
@@ -2119,19 +2634,43 @@ exit 17`)
 			t.Fatal(r)
 		}
 	}
-	c.check(2, "", "--hooks", dir, "slice")
-	c.check(2, "", "--hook-timeout", "0", "--", "true")
+	c.fails("--hooks cannot be used", "", "--hooks", dir, "slice")
+	c.fails("invalid hooks directory", "", "--hooks", log, "--", "true")
+	must(t, os.Chmod(filepath.Join(dir, "pre-start"), 0600))
+	c.fails("pre-start hook: expected an executable file", "", "--", "true")
+	c.fails("expected positive --hook-timeout", "", "--hook-timeout", "0", "--", "true")
+	must(t, os.Rename(filepath.Join(dir, "pre-start"), filepath.Join(dir, "linked")))
+	must(t, os.Chmod(filepath.Join(dir, "linked"), 0700))
+	must(t, os.Symlink("linked", filepath.Join(dir, "pre-start")))
+	c.fails("symlinks are not allowed", "", "--", "true")
 }
 
 func TestStats(t *testing.T) {
 	c := newCLI(t)
 	log := strings.Replace(row, "pay", "compact stats", 1)
 	dir := c.write(log + "\n" + span)
-	c.want("", log+"\n", "-f", dir, "compact")
+	c.want("", log+"\n", "-f", dir, "--regexp", "compact")
+	for _, args := range [][]string{{"compact"}, {"compact", dir}, {"compact", "--follow"}, {"-f", dir, "compact"}} {
+		r := c.check(2, "", args...)
+		if r.out != "" || !strings.Contains(r.diag, "use dtel stats") {
+			t.Fatal(args, r)
+		}
+	}
+	entries, err := os.ReadDir(c.env["DTEL_STORE"])
+	must(t, err)
+	if len(entries) != 1 {
+		t.Fatal("compact started a capture")
+	}
 	c.want("", log+"\n", "-f", dir, "--regexp", "stats")
 	const want = `{"state":"complete","logs":0,"spans":1,"metrics":0,"span_errors":0,"first_ts":"1704067200000000002","last_ts":"1704067200000000002"}` + "\n"
 	c.want("", want, "stats", "--service", "auth", dir)
 	c.want(span, want, "stats", "-")
+	c.want(record("span", 10, "a")+"\n"+record("log", -2, "b")+"\n"+record("metric", 20, "c")+"\n"+record("log", 3, "d"),
+		`{"state":"complete","logs":2,"spans":1,"metrics":1,"span_errors":0,"first_ts":"-2","last_ts":"20"}`+"\n", "stats", "-")
+	for _, field := range []string{`"status":42`, `"status":{"code":2}`, `"STATUS":"ERROR"`} {
+		c.want(strings.Replace(span, "{", "{"+field+",", 1), want, "stats", "-")
+	}
+	c.want(strings.Replace(span, "{", `{"status":"ERR\u004fR",`, 1), strings.Replace(want, `"span_errors":0`, `"span_errors":1`, 1), "stats", "-")
 }
 
 func TestFollowIdle(t *testing.T) {
@@ -2143,17 +2682,129 @@ func TestFollowIdle(t *testing.T) {
 	}
 }
 
+// Start the CLI under a deadline. An assertion before Wait must not
+// leave a process behind or outlive the test's temporary files.
+func startCLI(t testing.TB, cmd *exec.Cmd) {
+	t.Helper()
+	must(t, cmd.Start())
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Errorf("kill process: %v", err)
+			}
+			if err := cmd.Wait(); err != nil {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Errorf("wait for process: %v", err)
+				}
+			}
+		}
+	})
+}
+
+func TestBlockedStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"open", syscall.SIGTERM},
+		{"read", syscall.SIGHUP},
+		{"write", syscall.SIGQUIT},
+		{"import", syscall.SIGTERM},
+		{"csv", syscall.SIGTERM},
+		{"report", syscall.SIGINT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCLI(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), "input")
+			args := []string{"--debug", "-f", path}
+			blockedOutput := tc.name == "write" || tc.name == "report"
+			if !blockedOutput {
+				must(t, syscall.Mkfifo(path, 0600))
+			}
+			switch tc.name {
+			case "write":
+				must(t, os.WriteFile(path, bytes.Repeat([]byte(row+"\n"), 30000), 0600))
+				args = append(args, "slice")
+			case "report":
+				dir := c.write(row)
+				// A report larger than the pipe forces the encoder to block.
+				data, err := json.Marshal(report{Version: 1, ID: "large", Directory: strings.Repeat("x", 4<<20)})
+				must(t, err)
+				must(t, os.WriteFile(filepath.Join(dir, "report.json"), data, 0600))
+				args = []string{"report", dir}
+			case "csv":
+				args = append(args, "csv", "--fields", "signal")
+			case "import":
+				args = append(args, "write")
+			default:
+				args = append(args, "slice")
+			}
+			cmd := c.command(ctx, args...)
+			out, err := cmd.StdoutPipe()
+			must(t, err)
+			diag, err := cmd.StderrPipe()
+			must(t, err)
+			startCLI(t, cmd)
+			lines := bufio.NewScanner(diag)
+			if blockedOutput {
+				// Wait for output and then leave the pipe full.
+				_, err = io.ReadFull(out, make([]byte, 1))
+				must(t, err)
+			} else {
+				for lines.Scan() {
+					if strings.Contains(lines.Text(), "reading "+strconv.Quote(path)) {
+						break
+					}
+				}
+				if !strings.Contains(lines.Text(), "reading ") {
+					t.Fatal("input never selected")
+				}
+			}
+			if tc.name == "read" {
+				writer, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+				for errors.Is(err, syscall.ENXIO) && ctx.Err() == nil {
+					time.Sleep(5 * time.Millisecond)
+					writer, err = os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+				}
+				must(t, err)
+				defer closeForTest(t, writer)
+				_, err = io.WriteString(writer, row+"\n")
+				must(t, err)
+			}
+			must(t, cmd.Process.Signal(tc.sig))
+			var messages []string
+			for lines.Scan() {
+				messages = append(messages, lines.Text())
+			}
+			must(t, lines.Err())
+			err = cmd.Wait()
+			if ctx.Err() != nil || cmd.ProcessState.ExitCode() != 128+int(tc.sig) || !strings.Contains(strings.Join(messages, "\n"), "interrupted by") {
+				t.Fatalf("first %s: %v, %v", tc.sig, err, messages)
+			}
+			if tc.name == "import" {
+				if r := c.check(2, "", "report"); !strings.Contains(r.out, `"capture":"incomplete"`) {
+					t.Fatal(r)
+				}
+			}
+		})
+	}
+}
+
 func TestInterruptWrite(t *testing.T) {
 	c := newCLI(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	cmd := c.command(ctx, "write")
+	target := filepath.Join(t.TempDir(), "copy.json")
+	cmd := c.command(ctx, "write", "--report-file", target)
 	in, err := cmd.StdinPipe()
 	must(t, err)
-	defer in.Close()
 	diag, err := cmd.StderrPipe()
 	must(t, err)
-	must(t, cmd.Start())
+	startCLI(t, cmd)
 	lines := bufio.NewScanner(diag)
 	if !lines.Scan() {
 		t.Fatalf("missing run directory: %v", lines.Err())
@@ -2171,17 +2822,25 @@ func TestInterruptWrite(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	// Simulate a competing publisher after the destination preflight.
+	must(t, os.WriteFile(target, []byte("existing"), 0600))
 	must(t, cmd.Process.Signal(syscall.SIGTERM))
+	var diagnostic string
 	for lines.Scan() {
-		t.Log(lines.Text())
+		diagnostic += lines.Text() + "\n"
 	}
 	must(t, lines.Err())
+	if !strings.Contains(diagnostic, target) || !strings.Contains(diagnostic, "interrupted by") {
+		t.Fatal(diagnostic)
+	}
 	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 143 {
 		t.Fatalf("write: %v", err)
 	}
 	readFile(t, dir, "incomplete")
-	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"capture":"incomplete"`) || !strings.Contains(r.out, `"logs":1`) {
-		t.Fatal(r)
+	var saved report
+	must(t, json.Unmarshal([]byte(c.check(2, "", "report", dir).out), &saved))
+	if saved.Capture != "incomplete" || saved.Logs != 1 || saved.InterruptedBy != int(syscall.SIGTERM) {
+		t.Fatalf("interrupted import: %+v", saved)
 	}
 	if r := c.check(2, "", "slice", dir); r.out != row+"\n" {
 		t.Fatal(r)
@@ -2199,7 +2858,7 @@ func TestInterruptFollow(t *testing.T) {
 		cmd := c.command(ctx, "stats", "--follow", dir)
 		out, err := cmd.StdoutPipe()
 		must(t, err)
-		must(t, cmd.Start())
+		startCLI(t, cmd)
 		lines := bufio.NewScanner(out)
 		if !lines.Scan() || !strings.Contains(lines.Text(), `"state":"running"`) {
 			t.Fatal("missing initial statistics")
@@ -2250,9 +2909,9 @@ while ! grep -q '"metrics":2' "$SNAPSHOTS"; do sleep 0.02; done
 	c.want("", lines[len(lines)-1]+"\n", "stats", run)
 	c.want("", c.check(0, "", "slice", run).out, "slice", "--follow", run)
 	bad := runPath(t, c.check(2, row+"\n{", "write"))
-	c.check(2, "", "stats", "--follow", "--idle-timeout", "120ms", bad)
-	c.check(2, "", "slice", "--follow", "-")
-	c.check(2, "", "slice", "--follow", "--idle-timeout", "-1s", run)
+	c.fails("directory is not finalized", "", "stats", "--follow", "--idle-timeout", "120ms", bad)
+	c.fails("--follow requires one run directory", "", "slice", "--follow", "-")
+	c.fails("nonnegative idle timeout", "", "slice", "--follow", "--idle-timeout", "-1s", run)
 	c.check(0, "", "slice", "--follow", "--idle-timeout", "0", run)
 }
 
@@ -2273,6 +2932,34 @@ func TestSubmit(t *testing.T) {
 		`DTEL_TEST_ROLE=cli "$DTEL_BIN" submit --endpoint "$DTEL_ENDPOINT" "$TEST_ARCHIVE"`))
 	c.want("", c.check(0, "", "slice", dir).out, "slice", replayed)
 
+	t.Run("interrupt submit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ready := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Error(err)
+				return
+			}
+			ready <- struct{}{}
+			select {
+			case <-r.Context().Done():
+			case <-ctx.Done():
+			}
+		}))
+		defer srv.Close()
+		defer cancel()
+		cmd := c.command(ctx, "submit", "--endpoint", srv.URL, dir)
+		startCLI(t, cmd)
+		select {
+		case <-ready:
+			must(t, cmd.Process.Signal(syscall.SIGTERM))
+		case <-ctx.Done():
+			t.Fatal("collector never received the request")
+		}
+		if err := cmd.Wait(); ctx.Err() != nil || cmd.ProcessState.ExitCode() != 143 {
+			t.Fatal(err)
+		}
+	})
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -2286,9 +2973,21 @@ func TestSubmit(t *testing.T) {
 		w.Header().Set("Content-Type", "application/x-protobuf")
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/partial/"):
-			w.Write([]byte{10, 2, 8, 1})
+			if _, err := w.Write([]byte{10, 2, 8, 1}); err != nil {
+				t.Error(err)
+			}
+		case strings.HasPrefix(r.URL.Path, "/warning/"):
+			// Explicitly zero rejected records with a warning.
+			if _, err := w.Write([]byte{10, 6, 8, 0, 18, 2, 'o', 'k'}); err != nil {
+				t.Error(err)
+			}
 		case strings.HasPrefix(r.URL.Path, "/fail/"):
 			w.WriteHeader(503)
+		case strings.HasPrefix(r.URL.Path, "/permanent/"):
+			w.WriteHeader(400)
+		case strings.HasPrefix(r.URL.Path, "/later/"):
+			w.Header().Set("Retry-After", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
+			w.WriteHeader(429)
 		case strings.HasPrefix(r.URL.Path, "/redirect/"):
 			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
 		case r.URL.Path == "/v1/logs":
@@ -2308,33 +3007,135 @@ func TestSubmit(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c.check(2, "", "submit", "--endpoint", server.URL, plain)
-	c.check(2, "", "submit", "--endpoint", server.URL)
+	c.fails("complete capture with --preserve-otlp", "", "submit", "--endpoint", server.URL, plain)
+	c.fails("one explicit run directory", "", "submit", "--endpoint", server.URL)
 	c.env["DTEL_ENDPOINT"] = server.URL
-	c.check(2, "", "submit", dir)
+	c.fails("collector base URL", "", "submit", dir)
 	c.env["DTEL_SUBMIT_ENDPOINT"] = server.URL
+	for _, suffix := range []string{"/?", "/#", "?key=secret", "#fragment"} {
+		c.fails("collector base URL", "", "submit", "--endpoint", server.URL+suffix, dir)
+	}
+	for _, h := range []string{"bad name=private", "x=%00", "x=private%0a", "missing", "content-encoding=gzip"} {
+		c.env["OTEL_EXPORTER_OTLP_HEADERS"] = h
+		if got := c.check(2, "", "submit", dir); strings.Contains(got.diag, "private") || strings.Contains(got.diag, "batch 1") {
+			t.Fatal(got)
+		}
+	}
+	c.env["OTEL_EXPORTER_OTLP_HEADERS"] = "authorization=Bearer%20private,"
 	c.want("", "", "submit", dir)
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close()
-	if r := c.check(2, "", "submit", "--endpoint", closed.URL+"/private-path", dir); strings.Contains(r.diag, "private-path") {
-		t.Fatal("endpoint leaked")
+	if r := c.check(2, "", "submit", "--endpoint", closed.URL+"/private-path", dir); strings.Contains(r.diag, "private-path") || !strings.Contains(r.diag, "connection refused") {
+		t.Fatal(r.diag)
 	}
 	if calls.Load() != 3 {
 		t.Fatal(calls.Load())
 	}
-	for _, path := range []string{"/partial", "/fail", "/redirect"} {
-		r := c.check(2, "", "submit", "--endpoint", server.URL+path, dir)
-		if strings.Contains(r.diag, "private") {
-			t.Fatal("header leaked")
-		}
-	}
+	c.want("", "", "submit", "--endpoint", server.URL+"/warning", dir)
 	if calls.Load() != 6 {
 		t.Fatal(calls.Load())
 	}
+	for _, tc := range []struct {
+		path, reason string
+		attempts     int32
+	}{
+		{"/partial", "collector rejected records: 1", 1},
+		{"/fail", "HTTP 503", 3},
+		{"/permanent", "HTTP 400", 1},
+		{"/later", "HTTP 429", 1},
+		{"/redirect", "HTTP 307", 1},
+	} {
+		calls.Store(0)
+		r := c.check(2, "", "submit", "--endpoint", server.URL+tc.path, dir)
+		if !strings.Contains(r.diag, "batch 1: "+tc.reason) || strings.Contains(r.diag, "private") || calls.Load() != tc.attempts {
+			t.Fatal(tc.path, calls.Load(), r.diag)
+		}
+	}
+	calls.Store(0)
 	must(t, os.Truncate(filepath.Join(dir, "requests.otlp"), 1))
-	c.check(2, "", "submit", dir)
-	if calls.Load() != 6 {
+	c.fails("OTLP checksum mismatch", "", "submit", "--from-batch", "2", dir)
+	if calls.Load() != 0 {
 		t.Fatal("submitted damaged data")
+	}
+}
+
+func TestSubmitTimeout(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t)
+	c.env["DTEL_PRESERVE_OTLP"] = "true"
+	dir := c.capture(t, func(_, endpoint string) int {
+		if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(2)); got != 200 {
+			t.Fatal(got)
+		}
+		return 0
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer cancel()
+	cmd := c.command(ctx, "submit", "--endpoint", srv.URL, dir)
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState.ExitCode() != 2 || !bytes.Contains(out, []byte("batch 1: collector timed out")) || calls.Load() != 1 {
+		t.Fatalf("calls=%d, %v: %s", calls.Load(), err, out)
+	}
+}
+
+func TestSubmitRetry(t *testing.T) {
+	c := newCLI(t)
+	c.env["DTEL_PRESERVE_OTLP"] = "true"
+	dir := c.capture(t, func(_, endpoint string) int {
+		for i := byte(1); i <= 3; i++ {
+			if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(i)); got != 200 {
+				t.Fatal(got)
+			}
+		}
+		return 0
+	})
+	for _, code := range []int{408, 429, 502, 503, 504} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				i := calls.Add(1)
+				data, err := io.ReadAll(r.Body)
+				// Exhaust batch 2 on the first submit. Resume at 2,
+				// retry it once, then deliver batch 3.
+				want := []byte{1, 2, 2, 2, 2, 2, 3}
+				if err != nil || i > int32(len(want)) || !bytes.Equal(data, observed(want[i-1])) {
+					t.Errorf("unexpected request %d: %x %v", i, data, err)
+					return
+				}
+				if i >= 2 && i <= 5 {
+					delay := "0"
+					if i == 5 && code == 429 {
+						delay = "1"
+					}
+					w.Header().Set("Retry-After", delay)
+					w.WriteHeader(code)
+				}
+			}))
+			defer server.Close()
+			c := newCLI(t)
+			c.env["DTEL_SUBMIT_ENDPOINT"] = server.URL
+			c.env["DTEL_FROM_BATCH"] = "4"
+			c.fails("exceeds 3 saved batches", "", "submit", dir)
+			c.fails(fmt.Sprintf("batch 2: HTTP %d", code), "", "submit", "--from-batch", "1", dir)
+			c.env["DTEL_FROM_BATCH"] = "2"
+			start := time.Now()
+			c.want("", "", "submit", dir)
+			if calls.Load() != 7 || code == 429 && time.Since(start) < time.Second {
+				t.Fatalf("calls=%d, resume took %v", calls.Load(), time.Since(start))
+			}
+		})
 	}
 }
 
@@ -2366,9 +3167,40 @@ func TestDestinations(t *testing.T) {
 	}
 	// Keep timestamps and 64-bit IDs as text in every destination.
 	want := "1704067200000000001|pay|abcdef0123456789abcdef0123456789|a,\"b\"\nc"
-	if got := tool("sqlite3", ".import --csv records.csv logs\nselect * from logs;\n", ":memory:"); got != want {
+	const sqliteImport = `LC_ALL=C tr -d '\000' < records.csv | cmp records.csv - &&
+      sqlite3 -bail run.db 'CREATE TABLE logs(ts TEXT, service TEXT, trace_id TEXT, body TEXT)' \
+        '.import --csv --skip 1 records.csv logs'`
+	if !strings.Contains(string(readFile(t, "scripts", "README.md")), sqliteImport) {
+		t.Fatal("SQLite recipe and integration test differ")
+	}
+	sqlite := func(data string) error {
+		t.Helper()
+		must(t, os.WriteFile(filepath.Join(dir, "records.csv"), []byte(data), 0600))
+		cmd := exec.CommandContext(t.Context(), "sh", "-c", sqliteImport)
+		cmd.Dir = dir
+		return cmd.Run()
+	}
+	const digits = "00000000000000000000000000000123"
+	numeric := `{"v":1,"ts":"2","signal":"log","service":"01","trace_id":"` + digits + `","body":"007","res":{},"attr":{}}`
+	csv := c.check(0, row+"\n"+numeric+"\n"+strings.Replace(numeric, "007", "1e5", 1), "csv", "--fields", columns, "-").out
+	must(t, sqlite(csv))
+	if got := tool("sqlite3", "", "run.db", "SELECT * FROM logs WHERE rowid=1"); got != want {
 		t.Fatal(got)
 	}
+	query := "SELECT typeof(ts), typeof(service), service, typeof(trace_id), trace_id, typeof(body), hex(body) FROM logs WHERE rowid>1 ORDER BY rowid"
+	prefix := "text|text|01|text|" + digits + "|text|"
+	if got := tool("sqlite3", "", "run.db", query); got != prefix+"303037\n"+prefix+"316535" {
+		t.Errorf("SQLite changed text fields: %q", got)
+	}
+	must(t, os.Remove(filepath.Join(dir, "run.db")))
+	nul := c.check(0, strings.Replace(numeric, "007", `a\u0000b`, 1), "csv", "--fields", columns, "-").out
+	if !strings.Contains(nul, "a\x00b") || sqlite(nul) == nil {
+		t.Fatal("SQLite import failed to guard against truncation at NUL")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "run.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("SQLite started importing invalid input")
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "records.csv"), []byte(data), 0600))
 	tool("duckdb", "", ":memory:", "-c", "COPY (SELECT * FROM read_csv('records.csv',header=true,all_varchar=true,allow_quoted_nulls=false)) TO 'records.parquet' (FORMAT PARQUET)")
 	if got := tool("duckdb", "", ":memory:", "-noheader", "-list", "-c", "SELECT * FROM 'records.parquet'"); got != want {
 		t.Fatal(got)
@@ -2425,14 +3257,27 @@ func TestMarkerAndRunSelection(t *testing.T) {
 	if err != nil || len(files) != 2 {
 		t.Fatal(files, err)
 	}
+	var names []string
 	for _, f := range files {
-		b, err := os.ReadFile(filepath.Join(dir, "markers", f.Name()))
-		if err != nil || !strings.Contains(string(b), parts[1]) {
-			t.Fatal(string(b), err)
+		var m struct {
+			Name  string
+			Trace string `json:"trace_id"`
 		}
+		must(t, json.Unmarshal(readFile(t, filepath.Join(dir, "markers"), f.Name()), &m))
+		if m.Trace != parts[1] {
+			t.Fatal(m.Trace)
+		}
+		names = append(names, m.Name)
 	}
-	c.check(2, "", "mark", "no parent")
-	c.check(2, "", "--run-id", "../bad", "report")
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"checkout end", "checkout start"}) {
+		t.Fatal(names)
+	}
+	c.env["DTEL_DIR"], c.env["DTEL_ID"] = dir, filepath.Base(dir)
+	c.fails("nonzero trace ID", "", "mark", "--trace", strings.Repeat("0", 32), "zero")
+	delete(c.env, "DTEL_DIR")
+	c.fails("mark requires a wrapped command", "", "mark", "no parent")
+	c.fails("32-digit hexadecimal run ID", "", "--run-id", "../bad", "report")
 	run := c.write(row)
 	id := filepath.Base(run)
 	c.want("", row+"\n", "--run-id", id)

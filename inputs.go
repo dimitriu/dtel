@@ -84,19 +84,19 @@ func archives(ctx context.Context, store string, reportsOnly bool) ([]string, er
 		// the archive and its signal files.
 		var found bool
 		if reportsOnly {
-			info, err := os.Lstat(filepath.Join(path, "report.json"))
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			found = info.Mode().IsRegular()
+			var info os.FileInfo
+			info, err = os.Lstat(filepath.Join(path, "report.json"))
+			found = err == nil && info.Mode().IsRegular()
 		} else {
 			found, err = telemetry.IsRun(path)
-			if err != nil {
-				return nil, err
-			}
+		}
+		// Skip unrelated private subdirectories during discovery. Never
+		// suppress a permission error for a run ID or an explicit input.
+		if errors.Is(err, os.ErrNotExist) || (errors.Is(err, os.ErrPermission) && !validRunID(name)) {
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		if found {
 			paths = append(paths, path)
@@ -106,13 +106,13 @@ func archives(ctx context.Context, store string, reportsOnly bool) ([]string, er
 }
 
 // Each stream has its own decoder. A limit applies once, across all inputs.
-func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield func(telemetry.Record) error) error {
+func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield func(telemetry.Record) error) (running bool, result error) {
 	o.debugf("selected %d input(s)", len(paths))
 	q := o.query
 	var incomplete error
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
-			return err
+			return running, err
 		}
 		o.debugf("reading %q", path)
 		count := 0
@@ -121,10 +121,12 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 			return yield(r)
 		})
 		o.debugf("%d match(es) in %q", count, path)
-		if err != nil {
+		if errors.Is(err, telemetry.ErrRunning) {
+			running = true
+		} else if err != nil {
 			err = fmt.Errorf("%s: %w", path, err)
 			if !errors.Is(err, telemetry.ErrIncomplete) {
-				return errors.Join(incomplete, err)
+				return running, errors.Join(incomplete, err)
 			}
 			// An unsealed run should not hide matches from subsequent archives.
 			incomplete = errors.Join(incomplete, err)
@@ -136,17 +138,13 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 			}
 		}
 	}
-	return incomplete
+	return running, incomplete
 }
 
-func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) error {
+func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) (result error) {
+	var stream bool
 	if path != "-" {
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		info, err := f.Stat()
+		info, err := os.Stat(path)
 		if err != nil {
 			return err
 		}
@@ -156,27 +154,48 @@ func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q tel
 			}
 			return telemetry.ScanDir(ctx, path, q, yield)
 		}
-		if !info.Mode().IsRegular() {
-			stop := context.AfterFunc(ctx, func() { f.Close() })
-			defer stop()
+		stream = !info.Mode().IsRegular()
+		if !stream {
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer func() { result = errors.Join(result, f.Close()) }()
+			in = f
 		}
-		in = f
+	} else if f, ok := in.(*os.File); ok {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		stream = !info.Mode().IsRegular()
 	}
-	// Inherited stdin can be a blocking descriptor. Closing a Go file
-	// alone cannot wake a read on every Unix pipe or terminal. Keep the
-	// blocking read away from the goroutine that owns the archive.
-	if in == os.Stdin {
-		if info, err := os.Stdin.Stat(); err == nil && !info.Mode().IsRegular() {
-			reader, writer := io.Pipe()
-			defer reader.Close()
-			stop := context.AfterFunc(ctx, func() { writer.CloseWithError(context.Cause(ctx)) })
-			defer stop()
-			go func() {
-				_, err := io.Copy(writer, os.Stdin)
-				writer.CloseWithError(err)
-			}()
-			in = reader
+	if stream {
+		// Both opening a FIFO and reading an inherited descriptor can
+		// block in the kernel. Keep them away from the archive writer.
+		reader, writer := io.Pipe()
+		defer func() { result = errors.Join(result, reader.Close()) }()
+		finish := func(cause error) {
+			if err := writer.CloseWithError(cause); err != nil {
+				o.diag.Printf("closing input pipe: %v", err)
+			}
 		}
+		stop := context.AfterFunc(ctx, func() { finish(ctx.Err()) })
+		defer stop()
+		go func(src io.Reader) {
+			if path == "-" {
+				_, err := io.Copy(writer, src)
+				finish(err)
+				return
+			}
+			f, err := os.Open(path)
+			if err == nil {
+				_, err = io.Copy(writer, f)
+				err = errors.Join(err, f.Close())
+			}
+			finish(err)
+		}(in)
+		in = reader
 	}
 	if o.format != "otlp-json" {
 		return telemetry.Scan(ctx, in, q, yield)

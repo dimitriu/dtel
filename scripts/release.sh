@@ -5,51 +5,60 @@ version=${1:-dev}
 case "$version" in ''|.|..|*[!0-9A-Za-z._-]*) echo "invalid version" >&2; exit 2;; esac
 out=$PWD/dist/$version
 mkdir -p "$out"
-export CGO_ENABLED=0 LC_ALL=C TZ=UTC COPYFILE_DISABLE=1
+unset GOOS GOARCH
+export CGO_ENABLED=0 LC_ALL=C GOENV=off GOWORK=off GOFLAGS='' GOEXPERIMENT='' GOAMD64=v1 GOARM64=v8.0
+case "$version" in v[0-9]*) export GOTOOLCHAIN=go1.27.5 ;; esac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp LICENSE README.md scripts/smoke.sh "$stage/"
 mkdir "$stage/scripts"
 cp scripts/README.md "$stage/scripts/"
+mkdir -p "$stage/testdata/jq"
+cp testdata/jq/JQ-REPORT.md testdata/jq/JQ-REPORT-clickstack-catalogue.md "$stage/testdata/jq/"
 root=$(go env GOROOT)
 license=$root/LICENSE
 if [ ! -f "$license" ]; then license=$root/../LICENSE; fi
-{
-  echo "Go runtime and standard library"
-  cat "$license" "$root/PATENTS"
-  go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}} {{.Dir}}{{end}}{{end}}' . > "$stage/deps"
-  sort -u "$stage/deps" > "$stage/modules"
-  while read -r name dir; do
-    [ -n "$name" ] || continue
-    printf '\n%s\n' "$name"
-    cat "$dir/LICENSE"
-    if [ -f "$dir/NOTICE" ]; then cat "$dir/NOTICE"; fi
-  done < "$stage/modules"
-} > "$stage/THIRD_PARTY_NOTICES"
-case $(tar --version) in
-  *bsdtar*) set -- --uid 0 --gid 0 --uname root --gname root ;;
-  *) set -- --owner=0 --group=0 ;;
-esac
+go build -o "$stage/archive" scripts/archive.go
 for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 openbsd/amd64 netbsd/amd64; do
   export GOOS=${target%/*} GOARCH=${target#*/}
+  go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}} {{.Dir}}{{end}}{{end}}' . > "$stage/deps"
+  sort -u "$stage/deps" > "$stage/modules"
+  {
+    echo "Go runtime and standard library"
+    cat "$license" "$root/PATENTS"
+    while read -r name dir; do
+      [ -n "$name" ] || continue
+      printf '\n%s\n' "$name"
+      cat "$dir/LICENSE"
+      if [ -f "$dir/NOTICE" ]; then cat "$dir/NOTICE"; fi
+      if [ -f "$dir/PATENTS" ]; then cat "$dir/PATENTS"; fi
+      case "$name" in
+        github.com/klauspost/compress@*)
+          for file in internal/snapref/LICENSE zstd/internal/xxhash/LICENSE.txt; do
+            printf '\n%s\n' "$file"
+            cat "$dir/$file"
+          done
+          ;;
+      esac
+    done < "$stage/modules"
+  } > "$stage/THIRD_PARTY_NOTICES"
   name=dtel-$version-$GOOS-$GOARCH
   go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -X main.version=$version" -o "$stage/dtel" .
   bytes=$(wc -c < "$stage/dtel")
   printf '%s %d bytes\n' "$target" "$bytes"
   if [ "$target" = linux/amd64 ]; then test "$bytes" -le 14680064; fi
-  (cd "$stage"
-    chmod 755 dtel smoke.sh
-    chmod 644 LICENSE README.md scripts/README.md THIRD_PARTY_NOTICES
-    touch -t 200001010000 dtel LICENSE README.md scripts/README.md THIRD_PARTY_NOTICES smoke.sh
-    tar "$@" --format ustar -cf release.tar dtel LICENSE README.md scripts/README.md THIRD_PARTY_NOTICES smoke.sh
-    gzip -n -c release.tar > "$out/$name.tar.gz"
-  )
+  (cd "$stage" && ./archive dtel LICENSE README.md scripts/README.md testdata/jq/JQ-REPORT*.md THIRD_PARTY_NOTICES smoke.sh) > "$out/$name.tar.gz"
 done
 cd "$out"
+set -- dtel-*.tar.gz
+if [ "$#" -ne 7 ]; then
+  echo "unexpected archives in $out, use a clean output directory" >&2
+  exit 1
+fi
 if command -v sha256sum >/dev/null; then
-  sha256sum dtel-*.tar.gz > SHA256SUMS
+  sha256sum "$@" > SHA256SUMS
 else
-  shasum -a 256 dtel-*.tar.gz > SHA256SUMS
+  shasum -a 256 "$@" > SHA256SUMS
 fi
 
 cd ../..

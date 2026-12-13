@@ -7,7 +7,12 @@ trap 'rm -rf "$work"' EXIT
 dtel() {
   env -i PATH="$PATH" DTEL_STORE="$work" "$bin" "$@"
 }
-dtel --version
+actual=$(dtel --version)
+echo "$actual"
+if [ "$#" -gt 1 ] && [ "$actual" != "dtel $2" ]; then
+  echo "expected dtel $2, got $actual" >&2
+  exit 1
+fi
 dtel --report-file "$work/job.json" -- true
 grep -q '"capture":"complete"' "$work/job.json"
 dtel report > "$work/result"
@@ -26,8 +31,12 @@ if command -v curl >/dev/null 2>&1; then
   dtel --report-file "$work/export.json" -- sh -ec '
     curl -qfsS --max-time 5 -H "Content-Type: application/x-protobuf" \
       --data-binary "@$1" "$DTEL_ENDPOINT/v1/logs"
-  ' sh "$work/log.pb"
+    "$DTEL_BIN" stats
+  ' sh "$work/log.pb" > "$work/snapshot"
+  grep -q '"state":"running","logs":1' "$work/snapshot"
   grep -q '"logs":1' "$work/export.json"
   dtel --signal log '"ts":"42"' > "$work/result"
   grep -q '"ts_source":"observed"' "$work/result"
+else
+  echo "smoke: skipped the OTLP receiver test (curl unavailable)" >&2
 fi

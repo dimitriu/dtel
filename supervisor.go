@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 )
 
 type supervisor struct {
+	terminal     bool
 	hooks        string
 	hookTimeout  time.Duration
 	stderr       io.Writer
@@ -20,6 +23,8 @@ type supervisor struct {
 	interruption error
 	watcher      *exec.Cmd
 	pipe         *os.File
+	firstFailure sync.Once
+	failure      error
 }
 
 // Only the wrapper holds the write end. Even SIGKILL closes it. Keep
@@ -31,39 +36,46 @@ func (s *supervisor) watch(bin, dir string) error {
 	if err != nil {
 		return err
 	}
-	defer r.Close()
 	cmd := exec.Command(bin)
 	cmd.Args[0] = watcherName
 	cmd.Dir = dir
 	cmd.ExtraFiles = []*os.File{r}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		w.Close()
-		return err
+		return errors.Join(err, r.Close(), w.Close())
 	}
+	s.recordError(r.Close())
 	s.watcher, s.pipe = cmd, w
 	return nil
+}
+
+// Hook waiters also write to the watcher pipe. Keep the first failure
+// until every child has been reaped. A signal can race normal exit.
+func (s *supervisor) recordError(err error) {
+	if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+		s.firstFailure.Do(func() { s.failure = err })
+	}
 }
 
 // Negative targets identify isolated process groups. For terminal jobs
 // only the direct child belongs to us.
 func (s *supervisor) track(target int, active bool) {
-	fmt.Fprintln(s.pipe, target, active)
+	_, err := fmt.Fprintln(s.pipe, target, active)
+	s.recordError(err)
 }
 
 func (s *supervisor) close() error {
-	s.pipe.Close()
-	if err := s.watcher.Wait(); err != nil {
-		return fmt.Errorf("process watcher: %v", err)
+	err := errors.Join(s.failure, s.pipe.Close(), s.watcher.Wait())
+	if err != nil {
+		return fmt.Errorf("process supervision: %v", err)
 	}
 	return nil
 }
 
-func watchParent() {
+func watchParent() error {
 	pipe := os.NewFile(3, "parent")
-	defer pipe.Close()
 	if info, err := pipe.Stat(); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
-		return
+		return errors.Join(err, pipe.Close())
 	}
 	in := bufio.NewReader(pipe)
 	active := make(map[int]bool)
@@ -79,12 +91,15 @@ func watchParent() {
 			delete(active, target)
 		}
 	}
-	_ = telemetry.MarkIncomplete(".")
+	err := errors.Join(pipe.Close(), telemetry.MarkIncomplete("."))
 	for target := range active {
 		if target < -1 || target > 1 {
-			_ = syscall.Kill(target, syscall.SIGKILL)
+			if killErr := syscall.Kill(target, syscall.SIGKILL); killErr != nil && !errors.Is(killErr, syscall.ESRCH) {
+				err = errors.Join(err, killErr)
+			}
 		}
 	}
+	return err
 }
 
 // A signal received during drain, seal or report publication belongs to
@@ -106,22 +121,23 @@ func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
 	// Redirecting stdin does not detach a controlling terminal. Keep its
 	// foreground group so a command can still read /dev/tty.
 	tty, err := os.OpenFile("/dev/tty", os.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
-	group := err != nil
-	if group {
+	s.terminal = err == nil
+	if !s.terminal {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	} else {
-		tty.Close()
+		s.recordError(tty.Close())
 	}
 	select {
 	case sig := <-s.signals:
-		return interrupted(sig.(syscall.Signal))
+		s.interruption = interrupted(sig.(syscall.Signal))
+		return s.interruption
 	default:
 	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	target := cmd.Process.Pid
-	if group {
+	if !s.terminal {
 		target = -target
 	}
 	s.track(target, true)
@@ -135,10 +151,10 @@ func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
 	case received := <-s.signals:
 		sig := received.(syscall.Signal)
 		s.interruption = interrupted(sig)
-		if !group {
+		if s.terminal {
 			return s.stopTerminalChild(cmd.Process, done, sig)
 		}
-		_ = syscall.Kill(target, sig)
+		s.recordError(syscall.Kill(target, sig))
 	}
 
 	// Give the entire group one grace period. A shell can exit well
@@ -153,14 +169,14 @@ func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
 			case <-s.signals:
 			case <-deadline:
 			}
-			_ = syscall.Kill(target, syscall.SIGKILL)
+			s.recordError(syscall.Kill(target, syscall.SIGKILL))
 			break
 		}
 		return err
 	case <-s.signals:
 	case <-deadline:
 	}
-	_ = syscall.Kill(target, syscall.SIGKILL)
+	s.recordError(syscall.Kill(target, syscall.SIGKILL))
 	return <-done
 }
 
@@ -173,18 +189,18 @@ func (s *supervisor) stopTerminalChild(child *os.Process, done <-chan error, sig
 		case err := <-done:
 			return err
 		case <-s.signals:
-			_ = child.Kill()
+			s.recordError(child.Kill())
 			return <-done
 		case <-time.After(shutdownGrace):
 		}
 	}
-	_ = child.Signal(sig)
+	s.recordError(child.Signal(sig))
 	select {
 	case err := <-done:
 		return err
 	case <-s.signals:
 	case <-time.After(shutdownGrace):
 	}
-	_ = child.Kill()
+	s.recordError(child.Kill())
 	return <-done
 }
