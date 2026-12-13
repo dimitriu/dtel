@@ -8,9 +8,14 @@ untrusted data as text with spreadsheet formulas disabled.
     run=$(jq -er '.directory' job.json)
     dtel -f "$run" csv --signal log --fields ts,service,trace_id,body > records.csv
 
-SQLite can create a table from the header in a new database.
+In a new SQLite database, declare each column as TEXT to keep leading
+zeros and numeric-looking strings. The SQLite shell can truncate a field
+at a NUL byte. The comparison below stops the import if it finds one
+and leaves records.csv unchanged.
 
-    sqlite3 run.db '.import --csv records.csv logs'
+    LC_ALL=C tr -d '\000' < records.csv | cmp records.csv - &&
+      sqlite3 -bail run.db 'CREATE TABLE logs(ts TEXT, service TEXT, trace_id TEXT, body TEXT)' \
+        '.import --csv --skip 1 records.csv logs'
 
 dtel quotes empty, missing and null fields as empty strings. To preserve
 those strings in Parquet, disable quoted nulls in DuckDB.

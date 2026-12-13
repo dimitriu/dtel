@@ -3096,9 +3096,40 @@ func TestDestinations(t *testing.T) {
 	}
 	// Keep timestamps and 64-bit IDs as text in every destination.
 	want := "1704067200000000001|pay|abcdef0123456789abcdef0123456789|a,\"b\"\nc"
-	if got := tool("sqlite3", ".import --csv records.csv logs\nselect * from logs;\n", ":memory:"); got != want {
+	const sqliteImport = `LC_ALL=C tr -d '\000' < records.csv | cmp records.csv - &&
+      sqlite3 -bail run.db 'CREATE TABLE logs(ts TEXT, service TEXT, trace_id TEXT, body TEXT)' \
+        '.import --csv --skip 1 records.csv logs'`
+	if !strings.Contains(string(readFile(t, "scripts", "README.md")), sqliteImport) {
+		t.Fatal("SQLite recipe and integration test differ")
+	}
+	sqlite := func(data string) error {
+		t.Helper()
+		must(t, os.WriteFile(filepath.Join(dir, "records.csv"), []byte(data), 0600))
+		cmd := exec.CommandContext(t.Context(), "sh", "-c", sqliteImport)
+		cmd.Dir = dir
+		return cmd.Run()
+	}
+	const digits = "00000000000000000000000000000123"
+	numeric := `{"v":1,"ts":"2","signal":"log","service":"01","trace_id":"` + digits + `","body":"007","res":{},"attr":{}}`
+	csv := c.check(0, row+"\n"+numeric+"\n"+strings.Replace(numeric, "007", "1e5", 1), "csv", "--fields", columns, "-").out
+	must(t, sqlite(csv))
+	if got := tool("sqlite3", "", "run.db", "SELECT * FROM logs WHERE rowid=1"); got != want {
 		t.Fatal(got)
 	}
+	query := "SELECT typeof(ts), typeof(service), service, typeof(trace_id), trace_id, typeof(body), hex(body) FROM logs WHERE rowid>1 ORDER BY rowid"
+	prefix := "text|text|01|text|" + digits + "|text|"
+	if got := tool("sqlite3", "", "run.db", query); got != prefix+"303037\n"+prefix+"316535" {
+		t.Errorf("SQLite changed text fields: %q", got)
+	}
+	must(t, os.Remove(filepath.Join(dir, "run.db")))
+	nul := c.check(0, strings.Replace(numeric, "007", `a\u0000b`, 1), "csv", "--fields", columns, "-").out
+	if !strings.Contains(nul, "a\x00b") || sqlite(nul) == nil {
+		t.Fatal("SQLite import failed to guard against truncation at NUL")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "run.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("SQLite started importing invalid input")
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "records.csv"), []byte(data), 0600))
 	tool("duckdb", "", ":memory:", "-c", "COPY (SELECT * FROM read_csv('records.csv',header=true,all_varchar=true,allow_quoted_nulls=false)) TO 'records.parquet' (FORMAT PARQUET)")
 	if got := tool("duckdb", "", ":memory:", "-noheader", "-list", "-c", "SELECT * FROM 'records.parquet'"); got != want {
 		t.Fatal(got)
