@@ -255,7 +255,11 @@ jobs:
           test "$(git rev-parse "$VERSION^{commit}")" = "$GITHUB_SHA"
           cd "dist/$VERSION"
           sha256sum --check SHA256SUMS
-          if gh release view "$VERSION" >/dev/null 2>&1; then
+          if draft=$(gh release view "$VERSION" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$draft" != false ]]; then
+              echo "::error::Existing release is a draft. Inspect its assets before retrying."
+              exit 1
+            fi
             echo "Checking previously published assets for $VERSION"
             gh release download "$VERSION" --dir published
             cmp SHA256SUMS published/SHA256SUMS
