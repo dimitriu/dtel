@@ -10,7 +10,7 @@ export CGO_ENABLED=0 LC_ALL=C GOENV=off GOWORK=off GOFLAGS='' GOEXPERIMENT='' GO
 case "$version" in v[0-9]*) export GOTOOLCHAIN=go1.27.5 ;; esac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp LICENSE README.md scripts/smoke.sh "$stage/"
+cp LICENSE README.md REFERENCE.md scripts/smoke.sh "$stage/"
 mkdir "$stage/scripts"
 cp scripts/README.md "$stage/scripts/"
 mkdir -p "$stage/testdata/jq"
@@ -47,7 +47,7 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 op
   bytes=$(wc -c < "$stage/dtel")
   printf '%s %d bytes\n' "$target" "$bytes"
   if [ "$target" = linux/amd64 ]; then test "$bytes" -le 14680064; fi
-  (cd "$stage" && ./archive dtel LICENSE README.md scripts/README.md testdata/jq/JQ-REPORT*.md THIRD_PARTY_NOTICES smoke.sh) > "$out/$name.tar.gz"
+  (cd "$stage" && ./archive dtel LICENSE README.md REFERENCE.md scripts/README.md testdata/jq/JQ-REPORT*.md THIRD_PARTY_NOTICES smoke.sh) > "$out/$name.tar.gz"
 done
 cd "$out"
 set -- dtel-*.tar.gz
