@@ -2213,6 +2213,41 @@ func TestGroupShutdown(t *testing.T) {
 	}
 }
 
+func TestKilledDescendant(t *testing.T) {
+	t.Parallel()
+	c := newCLI(t)
+	// Only the descendant keeps stdout open after dtel exits. Its read
+	// on fd 3 lets the test release it even if the group kill is broken.
+	input, hold, err := os.Pipe()
+	must(t, err)
+	defer closeForTest(t, hold)
+	rd, output, err := os.Pipe()
+	must(t, err)
+	defer closeForTest(t, rd)
+	cmd := c.follower(12*time.Second, "--", "/bin/sh", "-c", `
+		trap 'exit 0' TERM
+		exec 3<&0
+		(trap "" TERM; echo ready; read -r line <&3) &
+		wait`)
+	cmd.Stdin, cmd.Stdout = input, output
+	startCLI(t, cmd)
+	must(t, errors.Join(input.Close(), output.Close()))
+	must(t, rd.SetReadDeadline(time.Now().Add(5*time.Second)))
+	lines := bufio.NewScanner(rd)
+	if !lines.Scan() || lines.Text() != "ready" {
+		t.Fatal("descendant did not start", lines.Err())
+	}
+	start := time.Now()
+	must(t, cmd.Process.Signal(syscall.SIGTERM))
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 143 || time.Since(start) < 5*time.Second {
+		t.Fatal("group grace period", err, time.Since(start))
+	}
+	must(t, rd.SetReadDeadline(time.Now().Add(time.Second)))
+	if lines.Scan() || lines.Err() != nil {
+		t.Fatal("descendant survived group shutdown", lines.Err())
+	}
+}
+
 func TestForcedShutdown(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		t.Run(fmt.Sprint("second=", force), func(t *testing.T) {
@@ -2394,6 +2429,8 @@ echo hook-finished
 		{`trap 'echo caught-term; exit 0' TERM; kill -TERM "$PPID"; while :; do sleep 0.02; done`, "caught-term", 143},
 		{`trap 'echo caught-hup; exit 0' HUP; kill -HUP "$PPID"; while :; do sleep 0.02; done`, "caught-hup", 129},
 		{`trap "" INT TERM; echo forcing; kill -INT "$PPID"; sleep 0.1; kill -TERM "$PPID"; exec sleep 15`, "forcing", 137},
+		{`trap 'echo term-second; kill -TERM "$PPID"; exec sleep 7' TERM; kill -TERM "$PPID"; while :; do sleep 0.02; done`, "term-second", 137},
+		{`trap "" TERM; echo term-deadline; kill -TERM "$PPID"; exec sleep 7`, "term-deadline", 137},
 		{"echo terminal-exit", "terminal-exit", 130},
 	} {
 		c.env["PROGRAM"] = tc.program
@@ -2446,7 +2483,10 @@ echo hook-finished
 			code, err = strconv.Atoi(strings.TrimSpace(string(data)))
 			must(t, err)
 		}
-		if (tc.want == "caught" || tc.want == "caught-quit") && time.Since(start) < 5*time.Second {
+		if tc.want == "term-second" && time.Since(start) >= 5*time.Second {
+			t.Fatalf("second terminal signal did not force a stop: %s", &out)
+		}
+		if (tc.want == "caught" || tc.want == "caught-quit" || tc.want == "term-deadline") && time.Since(start) < 5*time.Second {
 			t.Fatalf("terminal signal forwarded without a grace period: %s", &out)
 		}
 		if code != tc.code || strings.Count(out.String(), tc.want) != 1 || !strings.Contains(out.String(), "hook-finished") {
