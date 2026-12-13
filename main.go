@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,7 +23,9 @@ var version = "dev"
 
 func main() {
 	if os.Args[0] == watcherName {
-		watchParent()
+		if watchParent() != nil {
+			os.Exit(2)
+		}
 		return
 	}
 	// Keep diagnostic writes to a closed pipe from terminating the wrapper.
@@ -30,13 +33,15 @@ func main() {
 	pipes := make(chan os.Signal, 1)
 	signal.Notify(pipes, syscall.SIGPIPE)
 	defer signal.Stop(pipes)
-	err := run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	// Diagnostics are best effort. A closed stderr must not change the child status.
+	diag := log.New(os.Stderr, "dtel: ", 0)
+	err := run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, diag)
 	if err == nil {
 		return
 	}
 	code := exitCode(err)
 	if _, ok := errors.AsType[*exec.ExitError](err); !ok {
-		fmt.Fprintln(os.Stderr, "dtel:", err)
+		diag.Print(err)
 	}
 	os.Exit(code)
 }
@@ -57,8 +62,8 @@ func exitCode(err error) int {
 	return 2
 }
 
-func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
-	o := &options{stderr: stderr}
+func run(ctx context.Context, args []string, in io.Reader, out io.Writer, diag *log.Logger) error {
+	o := &options{diag: diag}
 	if err := parse(args, o); err != nil {
 		return err
 	}

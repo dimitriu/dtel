@@ -94,12 +94,12 @@ func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
 			return fmt.Errorf("batch %d: collector request failed", i)
 		}
 		data, err := io.ReadAll(io.LimitReader(res.Body, requestLimit+1))
-		res.Body.Close()
-		if err != nil {
-			return err
-		}
+		closeErr := res.Body.Close()
 		if res.StatusCode != 200 {
-			return fmt.Errorf("batch %d: HTTP %d", i, res.StatusCode)
+			return errors.Join(fmt.Errorf("batch %d: HTTP %d", i, res.StatusCode), err, closeErr)
+		}
+		if err = errors.Join(err, closeErr); err != nil {
+			return err
 		}
 		if len(data) > requestLimit {
 			return errors.New("oversized OTLP response")

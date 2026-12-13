@@ -62,9 +62,13 @@ The output includes the header and one matching record.
 
 # Testing
 
-From the repository root, use Go 1.26 or later. The race detector needs
-a supported host and a C compiler.
+Run these checks from the repository root with Go 1.26 or later.
+Both lint commands must pass with golangci-lint 2.15.0. The second
+covers the standalone archive builder, which ./... skips.
+The race detector needs a supported host and a C compiler.
 
+    golangci-lint run ./...
+    golangci-lint run scripts/archive.go
     go vet ./...
     go test -count=1 ./...
     CGO_ENABLED=1 go test -race -count=1 ./...

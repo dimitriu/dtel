@@ -22,16 +22,20 @@ func mark(o *options, out io.Writer) error {
 		return err
 	}
 	trace := o.query.TraceID
-	var id [16]byte
-	rand.Read(id[:])
 	if trace == "" {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return err
+		}
 		trace = hex.EncodeToString(id[:])
 	}
 	if trace == "00000000000000000000000000000000" {
 		return errors.New("expected a nonzero trace ID")
 	}
 	var span [8]byte
-	rand.Read(span[:])
+	if _, err := rand.Read(span[:]); err != nil {
+		return err
+	}
 	m := struct {
 		Name      string `json:"name"`
 		Timestamp int64  `json:"ts,string"`

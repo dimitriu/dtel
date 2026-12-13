@@ -56,12 +56,11 @@ func publish(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(value)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Link(f.Name(), path)
 	}
-	return os.Link(f.Name(), path)
+	return errors.Join(err, os.Remove(f.Name()))
 }
 
 func (r *report) seal(w *telemetry.Writer, captureErr error) error {

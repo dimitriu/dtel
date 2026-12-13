@@ -63,15 +63,25 @@ func (c *CSV) Append(r Record) error {
 func (c *CSV) write(fields []string) error {
 	for i, field := range fields {
 		if i > 0 {
-			c.w.WriteByte(',')
+			if err := c.w.WriteByte(','); err != nil {
+				return err
+			}
 		}
 		first, _ := utf8.DecodeRuneInString(field)
 		if field == "" || field == `\.` || unicode.IsSpace(first) || strings.ContainsAny(field, ",\"\r\n") {
-			c.w.WriteByte('"')
-			c.w.WriteString(strings.ReplaceAll(field, `"`, `""`))
-			c.w.WriteByte('"')
+			if err := c.w.WriteByte('"'); err != nil {
+				return err
+			}
+			if _, err := c.w.WriteString(strings.ReplaceAll(field, `"`, `""`)); err != nil {
+				return err
+			}
+			if err := c.w.WriteByte('"'); err != nil {
+				return err
+			}
 		} else {
-			c.w.WriteString(field)
+			if _, err := c.w.WriteString(field); err != nil {
+				return err
+			}
 		}
 	}
 	// bufio retains the first write error.

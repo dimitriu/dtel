@@ -101,8 +101,7 @@ func Create(dir string) (*Writer, error) {
 		return nil, err
 	}
 	if err = os.Mkdir(dir, 0700); err != nil {
-		enc.Close()
-		return nil, err
+		return nil, errors.Join(err, enc.Close())
 	}
 	return &Writer{dir: dir, files: make(map[string]*file), encoder: enc}, nil
 }
@@ -116,8 +115,7 @@ func (w *Writer) open(signal string) (*file, error) {
 	}
 	idx, err := os.OpenFile(base+".idx", flags, 0600)
 	if err != nil {
-		data.Close()
-		return nil, err
+		return nil, errors.Join(err, data.Close())
 	}
 	f := &file{digest: sha256.New(), data: data, index: idx}
 	w.files[signal] = f
@@ -183,7 +181,9 @@ func (w *Writer) publish(f *file) error {
 	if _, err := f.index.Write(e[:]); err != nil {
 		return err
 	}
-	f.digest.Write(e[:])
+	if _, err := f.digest.Write(e[:]); err != nil {
+		return err
+	}
 	f.offset += uint64(len(b))
 	f.published += f.pending
 	f.pending = 0

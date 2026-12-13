@@ -1,0 +1,77 @@
+# Required Go checks for dtel, including tests.
+# Schema validated with v2.13.2; select a build compatible with your Go version.
+# https://golangci-lint.run/docs/configuration/file/
+version: "2"
+
+run:
+  timeout: 5m
+  modules-download-mode: readonly
+  tests: true
+  # Infer the language version from the destination project's go.mod.
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - unused
+    - ineffassign
+    - errcheck
+    - errorlint
+    - bodyclose
+    - sqlclosecheck
+    - rowserrcheck
+    - durationcheck
+    - contextcheck
+    - predeclared
+    - revive
+    - nolintlint
+  settings:
+    errcheck:
+      check-blank: true
+      # A failed assertion can intentionally panic for a documented invariant.
+      check-type-assertions: false
+      disable-default-exclusions: true
+    errorlint:
+      # Exposing a cause with %w is an API choice, not an unconditional rule.
+      errorf: false
+      asserts: true
+      comparison: true
+    staticcheck:
+      # Correctness and simplification; style is explicitly selected below.
+      checks: ["all", "-ST*", "-QF*"]
+    revive:
+      enable-default-rules: false
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: exported
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: package-comments
+        - name: receiver-naming
+        - name: var-naming
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-unused: false
+  exclusions:
+    generated: strict
+    presets: []
+    # Test code follows the same correctness and error-handling rules.
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    generated: strict
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

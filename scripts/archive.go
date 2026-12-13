@@ -7,32 +7,31 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"errors"
-	"fmt"
 	"io"
+	"log"
 	"os"
 )
 
 func main() {
+	log.SetFlags(0)
 	gz := gzip.NewWriter(os.Stdout)
 	tw := tar.NewWriter(gz)
 	for _, name := range os.Args[1:] {
 		if err := add(tw, name); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			log.Fatal(err)
 		}
 	}
 	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		log.Fatal(err)
 	}
 }
 
-func add(tw *tar.Writer, name string) error {
+func add(tw *tar.Writer, name string) (err error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { err = errors.Join(err, f.Close()) }()
 	info, err := f.Stat()
 	if err != nil {
 		return err

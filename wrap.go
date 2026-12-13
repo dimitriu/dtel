@@ -67,17 +67,19 @@ func (o *options) createRun() (string, *telemetry.Writer, error) {
 		return "", nil, err
 	}
 	var uid [16]byte
-	rand.Read(uid[:])
+	if _, err = rand.Read(uid[:]); err != nil {
+		return "", nil, err
+	}
 	dir := filepath.Join(root, hex.EncodeToString(uid[:]))
 	w, err := telemetry.Create(dir)
 	if err != nil {
 		return "", nil, err
 	}
-	fmt.Fprintln(o.stderr, "dtel:", dir)
+	o.diag.Print(dir)
 	return dir, w, nil
 }
 
-func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals <-chan os.Signal) error {
+func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals <-chan os.Signal) (result error) {
 	o.debugf("wrapping %q", o.program[0])
 	bin, err := os.Executable()
 	if err != nil {
@@ -87,7 +89,12 @@ func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals 
 	if err != nil {
 		return err
 	}
-	defer ln.Close()
+	defer func() {
+		// Serve closes the listener itself once it takes ownership.
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			result = errors.Join(result, err)
+		}
+	}()
 	dir, w, err := o.createRun()
 	if err != nil {
 		return err
@@ -105,10 +112,10 @@ func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals 
 		}
 		receiver.Originals = io.MultiWriter(raw, digest)
 	}
-	s := supervisor{hooks: o.hooks, hookTimeout: o.hookTimeout, stderr: o.stderr, signals: signals}
+	s := supervisor{hooks: o.hooks, hookTimeout: o.hookTimeout, stderr: o.diag.Writer(), signals: signals}
 	if err := s.watch(bin, dir); err != nil {
 		if raw != nil {
-			raw.Close()
+			err = errors.Join(err, raw.Close())
 		}
 		return r.finish(r.seal(w, err), o.reportFile)
 	}
@@ -117,7 +124,7 @@ func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals 
 	go func() { served <- server.Serve(ln) }()
 
 	cmd := exec.CommandContext(ctx, o.program[0], o.program[1:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, o.stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, o.diag.Writer()
 	cmd.Env = append(o.childEnv(endpoint, dir, filepath.Base(dir)), "DTEL_BIN="+bin)
 	started := time.Now()
 	var childErr error
@@ -162,11 +169,11 @@ func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals 
 	hookErr = errors.Join(hookErr, s.waitHook(concurrent))
 	r.HookFailed = hookErr != nil
 	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr, s.close())
-	fmt.Fprintf(o.stderr, "dtel: exit=%s elapsed=%s logs=%d spans=%d metrics=%d rejected=%d\n",
+	o.diag.Printf("exit=%s elapsed=%s logs=%d spans=%d metrics=%d rejected=%d",
 		status, elapsed.Round(time.Millisecond), r.Logs, r.Spans, r.Metrics, r.Rejected)
 	if childErr != nil {
 		if captureErr != nil {
-			fmt.Fprintln(o.stderr, "dtel:", captureErr)
+			o.diag.Print(captureErr)
 		}
 		return childErr
 	}

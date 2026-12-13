@@ -132,7 +132,7 @@ func scanDir(ctx context.Context, dir string, q *scan, yield func(Record) error,
 		pos := positions[signal]
 		err = q.frames(ctx, d, f, base+".idx", meta, manifest != nil, yield, &pos)
 		positions[signal] = pos
-		f.Close()
+		err = errors.Join(err, f.Close())
 		if err != nil {
 			return fmt.Errorf("%s: %w", signal, err)
 		}
@@ -157,7 +157,7 @@ func validIndex(idx *os.File, meta seal) bool {
 	return err == nil && meta.Index == fmt.Sprintf("%x", h.Sum(nil))
 }
 
-func (q *scan) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path string, meta seal, sealed bool, yield func(Record) error, pos *cursor) error {
+func (q *scan) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path string, meta seal, sealed bool, yield func(Record) error, pos *cursor) (result error) {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -176,7 +176,7 @@ func (q *scan) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path str
 	}
 	idx, err := os.Open(path)
 	if idx != nil {
-		defer idx.Close()
+		defer func() { result = errors.Join(result, idx.Close()) }()
 	}
 	if sealed && (err != nil || !validIndex(idx, meta)) {
 		if err := d.Reset(io.NewSectionReader(f, pos.offset, size-pos.offset)); err != nil {

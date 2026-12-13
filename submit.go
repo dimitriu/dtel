@@ -15,7 +15,7 @@ import (
 	"github.com/dimitriu/dtel/internal/otlp"
 )
 
-func submit(ctx context.Context, dir, endpoint string) error {
+func submit(ctx context.Context, dir, endpoint string) (err error) {
 	b, err := os.ReadFile(filepath.Join(dir, "report.json"))
 	if err != nil {
 		return err
@@ -34,9 +34,16 @@ func submit(ctx context.Context, dir, endpoint string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	stop := context.AfterFunc(ctx, func() { f.Close() })
-	defer stop()
+	// Cancellation can interrupt hashing. Only the owner of the close
+	// operation reports its result.
+	closed := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() { closed <- f.Close() })
+	defer func() {
+		if stop() {
+			closed <- f.Close()
+		}
+		err = errors.Join(err, <-closed)
+	}()
 	h := sha256.New()
 	if _, err = io.Copy(h, f); err != nil {
 		return err

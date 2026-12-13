@@ -90,7 +90,7 @@ func (s *supervisor) waitHook(h *hook) error {
 			select {
 			case err = <-h.done:
 			default:
-				_ = syscall.Kill(-h.process.Pid, send)
+				s.recordError(syscall.Kill(-h.process.Pid, send))
 				if send != syscall.SIGKILL {
 					continue
 				}

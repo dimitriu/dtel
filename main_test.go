@@ -117,6 +117,13 @@ func must(t testing.TB, err error) {
 	}
 }
 
+func closeForTest(t testing.TB, closer io.Closer) {
+	t.Helper()
+	if err := closer.Close(); err != nil {
+		t.Errorf("close %T: %v", closer, err)
+	}
+}
+
 func (c cli) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], args...)
 	// Model a CI job even when go test itself has a controlling terminal.
@@ -244,7 +251,8 @@ func TestProducer(t *testing.T) {
 		t.Skip("only run as the wrapped workload")
 	}
 	produce(t)
-	fmt.Println("workload stdout")
+	_, err = fmt.Println("workload stdout")
+	must(t, err)
 	os.Exit(code)
 }
 
@@ -372,7 +380,11 @@ func pendingExport(t *testing.T, endpoint string) func() {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
 	must(t, err)
-	t.Cleanup(func() { conn.Close() })
+	t.Cleanup(func() {
+		if conn != nil {
+			closeForTest(t, conn)
+		}
+	})
 	must(t, conn.SetDeadline(time.Now().Add(9*time.Second)))
 	body := observed(3)
 	_, err = fmt.Fprintf(conn, "POST /v1/logs HTTP/1.1\r\nHost: localhost\r\nContent-Type: %s\r\nContent-Length: %d\r\nExpect: 100-continue\r\n\r\n", protobuf, len(body))
@@ -393,6 +405,7 @@ func pendingExport(t *testing.T, endpoint string) func() {
 		must(t, err)
 		check(200)
 		must(t, conn.Close())
+		conn = nil
 	}
 }
 
@@ -412,7 +425,7 @@ func TestReceiverConcurrency(t *testing.T) {
 				// Send the fifth export before releasing any bodies.
 				conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
 				must(t, err)
-				defer conn.Close()
+				defer closeForTest(t, conn)
 				req, err := http.NewRequestWithContext(t.Context(), "POST", endpoint+"/v1/logs", bytes.NewReader(observed(4)))
 				must(t, err)
 				req.Header.Set("Content-Type", protobuf)
@@ -460,7 +473,7 @@ func TestCancelledExport(t *testing.T) {
 		}
 		conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
 		must(t, err)
-		defer conn.Close()
+		defer closeForTest(t, conn)
 		must(t, conn.SetDeadline(time.Now().Add(4*time.Second)))
 		// Half-close an empty export while it waits for a slot. The
 		// server sees EOF but we can still read its protobuf status.
@@ -517,7 +530,7 @@ func TestOversizedUpload(t *testing.T) {
 			// Some clients finish sending before they look for a response.
 			conn, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "http://"), time.Second)
 			must(t, err)
-			defer conn.Close()
+			defer closeForTest(t, conn)
 			must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 			req, err := http.NewRequestWithContext(t.Context(), "POST", endpoint+"/v1/logs", bytes.NewReader(make([]byte, 5<<20)))
 			must(t, err)
@@ -568,6 +581,7 @@ func TestRequests(t *testing.T) {
 			{"/v1/logs", protobuf, "identity", wire, 200},
 			{"/v1/metrics", protobuf, "", nil, 200},
 			{"/v1/logs", "application/json", "", wire, 415},
+			{"/v1/logs", protobuf + "; malformed", "", wire, 415},
 			{"/v1/logs", protobuf, "other", wire, 415},
 			{"/v1/logs", protobuf, "gzip", wire, 400},
 			{"/v1/logs", protobuf, "gzip", compressed(t, large), 413},
@@ -581,7 +595,7 @@ func TestRequests(t *testing.T) {
 		}
 		return 2
 	})
-	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":7`) {
+	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"rejected_requests":8`) {
 		t.Fatal(r)
 	}
 	if r := c.check(2, "", "csv", "--fields", "ts,ts_source", dir); r.out != "ts,ts_source\n42,observed\n" {
@@ -945,7 +959,8 @@ func TestFilteredFollow(t *testing.T) {
 func TestLivePublication(t *testing.T) {
 	c := newCLI(t)
 	var want strings.Builder
-	want.WriteString("ts\n")
+	_, err := want.WriteString("ts\n")
+	must(t, err)
 	var follow *exec.Cmd
 	var live bytes.Buffer
 	dir := c.capture(t, func(dir, endpoint string) int {
@@ -956,7 +971,8 @@ func TestLivePublication(t *testing.T) {
 			if got := post(t, endpoint, "/v1/logs", protobuf, "", observed(byte(i))); got != 200 {
 				t.Fatal(got)
 			}
-			fmt.Fprintln(&want, i)
+			_, err := fmt.Fprintln(&want, i)
+			must(t, err)
 			if i == 1 {
 				c.want("", c.check(2, "", "slice", dir).out, "slice", "--follow", "--limit", "1", dir)
 				if r := c.check(2, "", "report", dir); !strings.Contains(r.diag, "final report is unavailable") {
@@ -995,8 +1011,9 @@ func FuzzBatch(f *testing.F) {
 				continue
 			}
 			for _, r := range records {
-				rows.Write(r.Raw)
-				rows.WriteByte('\n')
+				_, err := rows.Write(r.Raw)
+				must(t, err)
+				must(t, rows.WriteByte('\n'))
 			}
 		}
 		if rows.Len() > 0 {
@@ -1011,7 +1028,7 @@ func FuzzBatch(f *testing.F) {
 func fuzzSlice(t *testing.T, data []byte) ([]byte, error) {
 	t.Helper()
 	var out bytes.Buffer
-	o := &options{command: "slice", inputs: []string{"-"}, stderr: io.Discard}
+	o := &options{command: "slice", inputs: []string{"-"}}
 	err := execute(t.Context(), o, bytes.NewReader(data), &out)
 	return out.Bytes(), err
 }
@@ -1201,14 +1218,14 @@ func TestPipeErrors(t *testing.T) {
 	read, write, err := os.Pipe()
 	must(t, err)
 	must(t, read.Close())
-	defer write.Close()
+	defer closeForTest(t, write)
 	// A pipe with no reader is normal. Other output errors must fail.
 	bad, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
 	if err != nil {
 		bad, err = os.Open(os.DevNull)
 	}
 	must(t, err)
-	defer bad.Close()
+	defer closeForTest(t, bad)
 	dir := c.write(row)
 	c.stdout = write
 	if r := c.check(2, "{", "stats", "-"); !strings.Contains(r.diag, "line 1") {
@@ -1223,6 +1240,9 @@ func TestPipeErrors(t *testing.T) {
 		c.stdout = bad
 		c.fails("write /dev/stdout", row, args...)
 	}
+	// A quoted field larger than bufio's buffer fails during Append.
+	large := strings.Replace(row, "pay", strings.Repeat("x", 8192)+",y", 1)
+	c.fails("write /dev/stdout", large, "csv", "--fields", "service", "-")
 }
 
 func TestReleaseInputs(t *testing.T) {
@@ -1427,7 +1447,8 @@ func TestIndexedMatchesIndependentOracle(t *testing.T) {
 	var times [3000]int64
 	for i := range times {
 		times[i] = rng.Int64N(1000)
-		fmt.Fprintln(&input, record("log", times[i], []string{"a", "b"}[i%2]))
+		_, err := fmt.Fprintln(&input, record("log", times[i], []string{"a", "b"}[i%2]))
+		must(t, err)
 	}
 	dir := c.write(input.String())
 	if len(readFile(t, dir, "logs.idx")) <= 32 {
@@ -1789,7 +1810,8 @@ func TestLoadProducer(t *testing.T) {
 			t.Fatal(resp.Status)
 		}
 	}
-	fmt.Println(time.Now().UnixNano())
+	_, err = fmt.Println(time.Now().UnixNano())
+	must(t, err)
 	os.Exit(0)
 }
 
@@ -2182,7 +2204,7 @@ echo "$DTEL_DIR"
 exec sleep 5`)
 	rd, wr, err := os.Pipe()
 	must(t, err)
-	defer rd.Close()
+	defer closeForTest(t, rd)
 	cmd.Stderr = wr
 	out, err := cmd.StdoutPipe()
 	must(t, err)
@@ -2216,7 +2238,7 @@ func TestClosedDiagnostics(t *testing.T) {
 	rd, wr, err := os.Pipe()
 	must(t, err)
 	must(t, rd.Close())
-	defer wr.Close()
+	defer closeForTest(t, wr)
 	cmd := c.command(t.Context(), "--debug", "--", "/bin/sh", "-c", "exit 7")
 	cmd.Stderr = wr
 	if err := cmd.Run(); cmd.ProcessState.ExitCode() != 7 {
@@ -2232,7 +2254,7 @@ func TestQuietReceiver(t *testing.T) {
 	var conn net.Conn
 	defer func() {
 		if conn != nil {
-			conn.Close()
+			closeForTest(t, conn)
 		}
 	}()
 	dir := c.capture(t, func(_, endpoint string) int {
@@ -2345,8 +2367,15 @@ func startCLI(t testing.TB, cmd *exec.Cmd) {
 	must(t, cmd.Start())
 	t.Cleanup(func() {
 		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Errorf("kill process: %v", err)
+			}
+			if err := cmd.Wait(); err != nil {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Errorf("wait for process: %v", err)
+				}
+			}
 		}
 	})
 }
@@ -2420,7 +2449,7 @@ func TestBlockedStreams(t *testing.T) {
 					writer, err = os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
 				}
 				must(t, err)
-				defer writer.Close()
+				defer closeForTest(t, writer)
 				_, err = io.WriteString(writer, row+"\n")
 				must(t, err)
 			}

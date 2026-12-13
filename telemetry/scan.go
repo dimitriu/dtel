@@ -123,7 +123,10 @@ func Scan(ctx context.Context, src io.Reader, q Query, yield func(Record) error)
 		return err
 	}
 	b := bufio.NewReader(src)
-	prefix, _ := b.Peek(4)
+	prefix, err := b.Peek(4)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
 	var in io.Reader = b
 	if bytes.Equal(prefix, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
 		d, err := decoder(b)

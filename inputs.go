@@ -139,7 +139,7 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 	return incomplete
 }
 
-func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) error {
+func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) (result error) {
 	var stream bool
 	if path != "-" {
 		info, err := os.Stat(path)
@@ -158,7 +158,7 @@ func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q tel
 			if err != nil {
 				return err
 			}
-			defer f.Close()
+			defer func() { result = errors.Join(result, f.Close()) }()
 			in = f
 		}
 	} else if f, ok := in.(*os.File); ok {
@@ -172,21 +172,26 @@ func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q tel
 		// Both opening a FIFO and reading an inherited descriptor can
 		// block in the kernel. Keep them away from the archive writer.
 		reader, writer := io.Pipe()
-		defer reader.Close()
-		stop := context.AfterFunc(ctx, func() { writer.CloseWithError(ctx.Err()) })
+		defer func() { result = errors.Join(result, reader.Close()) }()
+		finish := func(cause error) {
+			if err := writer.CloseWithError(cause); err != nil {
+				o.diag.Printf("closing input pipe: %v", err)
+			}
+		}
+		stop := context.AfterFunc(ctx, func() { finish(ctx.Err()) })
 		defer stop()
 		go func(src io.Reader) {
-			if path != "-" {
-				f, err := os.Open(path)
-				if err != nil {
-					writer.CloseWithError(err)
-					return
-				}
-				defer f.Close()
-				src = f
+			if path == "-" {
+				_, err := io.Copy(writer, src)
+				finish(err)
+				return
 			}
-			_, err := io.Copy(writer, src)
-			writer.CloseWithError(err)
+			f, err := os.Open(path)
+			if err == nil {
+				_, err = io.Copy(writer, f)
+				err = errors.Join(err, f.Close())
+			}
+			finish(err)
 		}(in)
 		in = reader
 	}

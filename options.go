@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -125,13 +126,13 @@ type options struct {
 	inputs, program                []string
 	query                          telemetry.Query
 	debug, help, explicitStore     bool
-	stderr                         io.Writer
+	diag                           *log.Logger
 	configEnv                      map[string]bool // option defaults to remove from the child
 }
 
 func (o *options) debugf(format string, args ...any) {
 	if o.debug {
-		fmt.Fprintf(o.stderr, "dtel: "+format+"\n", args...)
+		o.diag.Printf(format, args...)
 	}
 }
 
