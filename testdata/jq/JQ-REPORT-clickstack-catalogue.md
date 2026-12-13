@@ -6,7 +6,7 @@ All SQL below was copied from files fetched with curl. Three things to know befo
 - **HyperDX-generated SQL:** this comes from Jest snapshot files. I removed the enclosing quotes and unescaped the backticks; the text is otherwise unchanged.
 - **Schema drift:** several doc examples use a `TimestampTime` column that the current `otel_logs` schemas do not have (see 1.7).
 
-Raw downloads are in `/private/tmp/claude-501/s/496371685298/scratchpad/dl` (scratchpad, may be cleared).
+Section 3 lists the source URLs and the results of the original downloads.
 
 ## Section 1: Schemas
 

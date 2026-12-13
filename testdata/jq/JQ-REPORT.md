@@ -34,6 +34,10 @@ DuckDB 2.0.1 running the SQL in Appendix A on the same rows.
 
 ## 2. Environment
 
+The original measurements used the development build below. The recipes
+require `dtel stats`, which first shipped in v0.1.2. A separate rerun on
+tag v0.1.2 reproduced all 22 results and both hashes in section 11.
+
 | Item | Value |
 |---|---|
 | Machine | Apple M3 Pro, arm64, 18 GB RAM, macOS 27.2.1 |
@@ -93,10 +97,10 @@ Facts that shape the jq code:
   matches any field. The recipes use it only as a prefilter and repeat the
   exact field test in jq (for example `--regexp '"sev":"ERROR"'` followed by
   `select(.sev == "ERROR")`).
-- A word after `slice` is an input path, not a pattern. With a store
-  configured, `dtel slice --signal metric 'x'` fails with
-  `dtel: choose --store or input paths`. The recipes use `--regexp`, or the
-  search form `dtel [OPTIONS] PATTERN`.
+- A word after `slice` is an input path. With only DTEL_STORE set,
+  `dtel slice --signal metric 'x'` tries to open a file named x.
+  An explicit `--store` conflicts with that path. The recipes use
+  `--regexp` or the search form `dtel [OPTIONS] PATTERN`.
 - `dtel` with a store and no pattern and no filter prints the help text and
   exits 2. `dtel slice` prints every row.
 - `dtel write --format otlp-json` accepts repeated `-f` and imports all
@@ -326,8 +330,8 @@ Not tested:
 - A real capture from an SDK. All rows came from `dtel write --format
   otlp-json`.
 - Other jq implementations (gojq, jaq). Neither is installed.
-- Whether `--from` / `--to` accept fractional seconds, which would allow
-  marker-bounded filtering in dtel instead of in jq.
+- Filtering at marker boundaries using dtel. The CLI accepts fractional
+  seconds in RFC3339 timestamps for `--from` and `--to`.
 - Linux. The memory measurement uses the macOS form of `/usr/bin/time`.
 
 ## 10. What this means for dtel's scope
@@ -364,14 +368,15 @@ Topics worth researching before committing to that:
 Requirements: Go 1.26 or later, jq 1.8, DuckDB CLI 2.x, Python 3, macOS
 (for `/usr/bin/time -l`; see `lib.sh` for the Linux form).
 
-1. Extract the files from Appendix A into an empty directory:
+1. From the repository root, extract the files from Appendix A into a
+   fresh directory.
 
    ```sh
    mkdir suite
    awk -v dir=suite '
      /^### FILE: / { name = $3; next }
      /^~~~~$/ { if (inb) { close(out); inb = 0 } else { inb = 1; out = dir "/" name; printf "" > out }; next }
-     inb { print > out }' JQ-REPORT.md
+     inb { print > out }' testdata/jq/JQ-REPORT.md
    ```
 
 2. Build dtel, generate and import the data. Generating and importing
