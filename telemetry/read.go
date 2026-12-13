@@ -12,18 +12,48 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
 
-// ErrIncomplete indicates that the writer has not sealed the directory.
+// ErrIncomplete indicates an aborted or abandoned run, or a follow timeout.
 var ErrIncomplete = errors.New("directory is not finalized")
 
+// ErrRunning indicates a successful snapshot of a run that was still open.
+var ErrRunning = errors.New("capture still running")
+
 // ScanDir reads log, span, then metric rows with a single shared limit.
-// Unsealed directories yield only published frames and return ErrIncomplete.
+// An unsealed directory yields published frames and returns ErrRunning
+// for a live snapshot or ErrIncomplete if the writer disappeared.
 func ScanDir(ctx context.Context, dir string, q Query, yield func(Record) error) error {
-	return scanDir(ctx, dir, &scan{Query: q}, yield, make(map[string]cursor))
+	err := scanDir(ctx, dir, &scan{Query: q}, yield, make(map[string]cursor))
+	if !errors.Is(err, ErrIncomplete) {
+		return err
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if closeErr := f.Close(); closeErr != nil {
+		return closeErr
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return ErrRunning
+	}
+	if err != nil {
+		return fmt.Errorf("check run lock: %w", err)
+	}
+	// The writer may have sealed and unlocked during the scan. The
+	// snapshot could lack its final frames, so never call it complete.
+	if err := CheckSeal(dir); err == nil {
+		return ErrRunning
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return ErrIncomplete
 }
 
 type cursor struct{ offset, index int64 }

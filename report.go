@@ -14,6 +14,7 @@ import (
 )
 
 type report struct {
+	InterruptedBy     int       `json:"interrupted_by,omitempty"`
 	SupervisionFailed bool      `json:"supervision_failed,omitempty"`
 	OTLPDigest        string    `json:"otlp_sha256,omitempty"`
 	HookFailed        bool      `json:"hook_failed,omitempty"`

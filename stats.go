@@ -47,14 +47,16 @@ func stats(ctx context.Context, o *options, paths []string, in io.Reader, out io
 	s := summary{State: "running"}
 	enc := json.NewEncoder(out)
 	var err error
+	var running bool
 	if o.follow {
 		err = telemetry.FollowDir(ctx, paths[0], o.query, o.idle, s.add, func() error { return enc.Encode(s) })
 	} else {
-		err = o.scan(ctx, paths, in, s.add)
+		running, err = o.scan(ctx, paths, in, s.add)
 	}
-	s.State = "complete"
 	if err != nil {
 		s.State = "incomplete"
+	} else if !running {
+		s.State = "complete"
 	}
 	return errors.Join(outputError(err), outputError(enc.Encode(s)))
 }

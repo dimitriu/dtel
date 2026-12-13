@@ -129,7 +129,8 @@ func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
 	}
 	select {
 	case sig := <-s.signals:
-		return interrupted(sig.(syscall.Signal))
+		s.interruption = interrupted(sig.(syscall.Signal))
+		return s.interruption
 	default:
 	}
 	if err := cmd.Start(); err != nil {

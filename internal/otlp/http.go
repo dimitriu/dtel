@@ -2,6 +2,7 @@ package otlp
 
 import (
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -78,6 +79,14 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			r.mu.Unlock()
 		}
 		// google.rpc.Status: int32 code = 1, string message = 2.
+		if media == "application/json" {
+			w.Header().Set("Content-Type", media)
+			w.WriteHeader(status)
+			return json.NewEncoder(w).Encode(struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			}{code, msg}) == nil
+		}
 		b := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), uint64(code))
 		b = protowire.AppendString(protowire.AppendTag(b, 2, protowire.BytesType), msg)
 		w.WriteHeader(status)

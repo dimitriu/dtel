@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
@@ -88,6 +89,7 @@ type file struct {
 // Writer owns a new directory. Call its methods from one goroutine.
 type Writer struct {
 	dir        string
+	lock       *os.File
 	files      map[string]*file
 	encoder    *zstd.Encoder
 	compressed []byte
@@ -103,7 +105,16 @@ func Create(dir string) (*Writer, error) {
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return nil, errors.Join(err, enc.Close())
 	}
-	return &Writer{dir: dir, files: make(map[string]*file), encoder: enc}, nil
+	// A lock on this run alone identifies its writer until close or process
+	// death. Readers never wait for it and no PID or heartbeat can go stale.
+	lock, err := os.Open(dir)
+	if err != nil {
+		return nil, errors.Join(err, enc.Close(), os.Remove(dir))
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, errors.Join(fmt.Errorf("lock run: %w", err), lock.Close(), enc.Close(), os.Remove(dir))
+	}
+	return &Writer{dir: dir, lock: lock, files: make(map[string]*file), encoder: enc}, nil
 }
 
 func (w *Writer) open(signal string) (*file, error) {
@@ -208,6 +219,7 @@ func (w *Writer) Close() (err error) {
 		if err != nil {
 			err = errors.Join(err, MarkIncomplete(w.dir))
 		}
+		err = errors.Join(err, w.lock.Close())
 	}()
 	if err := w.finish(false); err != nil {
 		return err
@@ -238,7 +250,7 @@ func (w *Writer) Close() (err error) {
 // Abort leaves published rows available and reports cleanup failures.
 // The caller already has any error returned by Append or Flush.
 func (w *Writer) Abort() error {
-	return errors.Join(w.finish(true), MarkIncomplete(w.dir))
+	return errors.Join(w.finish(true), MarkIncomplete(w.dir), w.lock.Close())
 }
 
 func (w *Writer) finish(aborting bool) error {

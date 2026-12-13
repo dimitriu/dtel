@@ -106,13 +106,13 @@ func archives(ctx context.Context, store string, reportsOnly bool) ([]string, er
 }
 
 // Each stream has its own decoder. A limit applies once, across all inputs.
-func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield func(telemetry.Record) error) error {
+func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield func(telemetry.Record) error) (running bool, result error) {
 	o.debugf("selected %d input(s)", len(paths))
 	q := o.query
 	var incomplete error
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
-			return err
+			return running, err
 		}
 		o.debugf("reading %q", path)
 		count := 0
@@ -121,10 +121,12 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 			return yield(r)
 		})
 		o.debugf("%d match(es) in %q", count, path)
-		if err != nil {
+		if errors.Is(err, telemetry.ErrRunning) {
+			running = true
+		} else if err != nil {
 			err = fmt.Errorf("%s: %w", path, err)
 			if !errors.Is(err, telemetry.ErrIncomplete) {
-				return errors.Join(incomplete, err)
+				return running, errors.Join(incomplete, err)
 			}
 			// An unsealed run should not hide matches from subsequent archives.
 			incomplete = errors.Join(incomplete, err)
@@ -136,7 +138,7 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 			}
 		}
 	}
-	return incomplete
+	return running, incomplete
 }
 
 func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q telemetry.Query, yield func(telemetry.Record) error) (result error) {

@@ -133,14 +133,14 @@ func execute(ctx context.Context, o *options, in io.Reader, out io.Writer) error
 	case "stats":
 		return stats(ctx, o, paths, in, out)
 	case "submit":
-		return submit(ctx, paths[0], o.endpoint)
+		return submit(ctx, paths[0], o.endpoint, o.fromBatch)
 	case "report":
 		return outputError(reports(ctx, paths, out))
 	case "write":
 		return write(ctx, o, paths, in)
 	case "csv":
 		sink := telemetry.NewCSV(out, strings.Split(o.fields, ","))
-		err = o.scan(ctx, paths, in, sink.Append)
+		_, err = o.scan(ctx, paths, in, sink.Append)
 		return errors.Join(outputError(err), outputError(sink.Close()))
 	default:
 		b := bufio.NewWriter(out)
@@ -153,7 +153,7 @@ func execute(ctx context.Context, o *options, in io.Reader, out io.Writer) error
 		if o.follow {
 			err = telemetry.FollowDir(ctx, paths[0], o.query, o.idle, appendRow, b.Flush)
 		} else {
-			err = o.scan(ctx, paths, in, appendRow)
+			_, err = o.scan(ctx, paths, in, appendRow)
 		}
 		return errors.Join(outputError(err), outputError(b.Flush()))
 	}
@@ -172,7 +172,7 @@ func write(ctx context.Context, o *options, paths []string, in io.Reader) error 
 		return err
 	}
 	r := newReport(dir)
-	err = o.scan(ctx, paths, in, w.Append)
+	_, err = o.scan(ctx, paths, in, w.Append)
 	return r.finish(r.seal(w, err), o.reportFile)
 }
 

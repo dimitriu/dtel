@@ -10,12 +10,11 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/dimitriu/dtel/telemetry"
-
 	"github.com/dimitriu/dtel/internal/otlp"
+	"github.com/dimitriu/dtel/telemetry"
 )
 
-func submit(ctx context.Context, dir, endpoint string) (err error) {
+func submit(ctx context.Context, dir, endpoint string, fromBatch int) (err error) {
 	b, err := os.ReadFile(filepath.Join(dir, "report.json"))
 	if err != nil {
 		return err
@@ -54,5 +53,5 @@ func submit(ctx context.Context, dir, endpoint string) (err error) {
 	if _, err = f.Seek(0, 0); err != nil {
 		return err
 	}
-	return otlp.Replay(ctx, f, endpoint, os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"))
+	return otlp.Replay(ctx, f, endpoint, os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"), fromBatch)
 }

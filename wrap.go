@@ -170,6 +170,10 @@ func wrap(ctx context.Context, o *options, in io.Reader, out io.Writer, signals 
 	r.HookFailed = hookErr != nil
 	supervisionErr := s.close()
 	r.SupervisionFailed = supervisionErr != nil
+	s.recordPendingSignal()
+	if sig, ok := errors.AsType[interrupted](s.interruption); ok {
+		r.InterruptedBy = int(sig)
+	}
 	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr, supervisionErr)
 	o.diag.Printf("exit=%s elapsed=%s logs=%d spans=%d metrics=%d rejected=%d",
 		status, elapsed.Round(time.Millisecond), r.Logs, r.Spans, r.Metrics, r.Rejected)

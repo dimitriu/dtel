@@ -23,7 +23,7 @@ Usage
   dtel [CAPTURE OPTIONS] -- PROGRAM [ARG ...]
   dtel [OPTIONS] [PATTERN]
   dtel mark [--trace ID] [--traceparent] NAME
-  dtel submit --endpoint URL DIR
+  dtel submit --endpoint URL [--from-batch N] DIR
   dtel [OPTIONS] report [DIR]
   dtel [OPTIONS] stats [--follow] [FILE | -]
   dtel [OPTIONS] slice [FILE | -]
@@ -76,6 +76,7 @@ Filters for search, slice, stats, csv and write
 Command options
   --traceparent         Print the marker context for a downstream request.
   --endpoint URL        Collector base URL for submit.
+  --from-batch N        Start submit at batch N (first batch is 1).
   --follow              After slice or stats, read new frames until seal.
   --idle-timeout DURATION  Stop after this long without frames (default 5m,
                            0 inside a run). Use 0 to wait for the seal.
@@ -94,7 +95,8 @@ Arguments and defaults
   All filters apply together. Searches default to all runs in the store.
   Only write can combine --store with an input path.
   Without inputs, slice, stats and csv use the current run (DTEL_DIR),
-  a configured store or stdin, in that order. Explicit --store wins. Write reads stdin.
+  a configured store or stdin, in that order. Report uses the current run
+  or the store and needs a final report. Explicit --store wins. Write reads stdin.
   Configuration flags map to uppercase variables such as DTEL_SIGNAL.
   --endpoint uses DTEL_SUBMIT_ENDPOINT, cleared for the command and hooks.
   Help and version are CLI-only.
@@ -118,6 +120,7 @@ type options struct {
 	traceparent                    bool
 	showVersion                    bool
 	endpoint                       string
+	fromBatch                      int
 	preserve                       bool
 	follow                         bool
 	idle                           time.Duration
@@ -196,6 +199,9 @@ func parse(args []string, o *options) error {
 		}
 	})
 	if invalid != "" {
+		if invalid == "f" {
+			return errors.New("-f cannot be used with this command")
+		}
 		return fmt.Errorf("--%s cannot be used with this command", invalid)
 	}
 	if o.runID != "" && len(o.inputs) > 0 {
@@ -243,6 +249,7 @@ func arguments(fs *flag.FlagSet, o *options, args []string) error {
 	// the wrapper a complete list of defaults to remove from its children.
 	fs.BoolVar(&o.traceparent, "traceparent", false, "print trace context")
 	fs.StringVar(&o.endpoint, "endpoint", "", "collector base URL")
+	fs.IntVar(&o.fromBatch, "from-batch", 1, "first batch to submit")
 	fs.BoolVar(&o.follow, "follow", false, "follow a live run")
 	idle := 5 * time.Minute
 	if os.Getenv("DTEL_DIR") != "" {
@@ -281,10 +288,13 @@ func commandArgs(fs *flag.FlagSet, o *options, args []string) error {
 	}
 	if o.command == "mark" {
 		if fs.NArg() != 1 || fs.Arg(0) == "" {
-			return errors.New("mark requires a name")
+			return errors.New("mark requires exactly one name")
 		}
 		o.marker = fs.Arg(0)
 		return nil
+	}
+	if fs.NArg() > 1 && strings.HasPrefix(fs.Arg(1), "-") && fs.Arg(1) != "-" {
+		return fmt.Errorf("put options such as %s before the input path", fs.Arg(1))
 	}
 	if fs.NArg() > 1 || (fs.NArg() > 0 && len(o.inputs) > 0) {
 		return errors.New("use repeated -f to select multiple inputs")
@@ -325,8 +335,18 @@ func validate(o *options, signals, from, to string) error {
 	if o.command == "write" && o.format != "ndjson" && o.format != "otlp-json" {
 		return errors.New("expected --format ndjson or otlp-json")
 	}
-	if o.command == "csv" && o.fields == "" {
-		return errors.New("csv requires --fields")
+	if o.command == "submit" && o.fromBatch < 1 {
+		return errors.New("expected a positive --from-batch")
+	}
+	if o.command == "csv" {
+		if o.fields == "" {
+			return errors.New("csv requires --fields")
+		}
+		for field := range strings.SplitSeq(o.fields, ",") {
+			if field == "" || strings.TrimSpace(field) != field {
+				return errors.New("--fields requires nonempty names without surrounding whitespace")
+			}
+		}
 	}
 	if signals != "" {
 		q.Signals = strings.Split(signals, ",")
@@ -381,7 +401,7 @@ func (o *options) accepts(name string) bool {
 		return o.command != "" && o.command != "mark"
 	case "run-id":
 		return o.command == "match" || o.command == "report" || o.command == "slice" || o.command == "csv" || o.command == "stats"
-	case "endpoint":
+	case "endpoint", "from-batch":
 		return o.command == "submit"
 	case "format":
 		return o.command == "write"

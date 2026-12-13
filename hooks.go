@@ -31,6 +31,9 @@ func (s *supervisor) startHook(name string, env []string) *hook {
 		return nil
 	}
 	h := &hook{name: name, done: make(chan error, 1)}
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		err = errors.New("symlinks are not allowed")
+	}
 	if err == nil && (!info.Mode().IsRegular() || info.Mode()&0111 == 0) {
 		err = errors.New("expected an executable file")
 	}

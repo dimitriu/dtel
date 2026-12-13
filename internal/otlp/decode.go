@@ -138,6 +138,9 @@ func decode(path string, b []byte, unmarshal func([]byte, proto.Message) error, 
 			res := attrs(group.Resource.GetAttributes())
 			for _, scope := range group.ScopeSpans {
 				for _, s := range scope.Spans {
+					if len(s.TraceId) == 0 || len(s.SpanId) == 0 {
+						return errors.New("OTLP span requires trace_id and span_id")
+					}
 					r := base("span", s.EndTimeUnixNano, res, scope.Scope, s.Attributes)
 					r.ids(s.TraceId, s.SpanId)
 					if len(s.ParentSpanId) > 0 {
@@ -338,7 +341,7 @@ func (b *budget) repeated(kind protoreflect.Kind, data []byte) error {
 }
 
 // OTLP represents these fields as raw bytes in protobuf and hex in JSON.
-// An empty ID is treated as absent in both formats.
+// An empty optional ID is treated as absent in both formats.
 func idSize(name string) int {
 	switch name {
 	case "trace_id", "traceId":
@@ -347,6 +350,10 @@ func idSize(name string) int {
 		return 8
 	}
 	return 0
+}
+
+func validID(id []byte, size int) bool {
+	return len(id) == size && !bytes.Equal(id, make([]byte, size))
 }
 
 // Walk message boundaries before materializing the tree.
@@ -377,7 +384,7 @@ func (b *budget) check(data []byte, desc protoreflect.MessageDescriptor, depth i
 				return protowire.ParseError(k)
 			}
 			if field != nil && field.Kind() == protoreflect.BytesKind && len(value) != 0 {
-				if size := idSize(string(field.Name())); size != 0 && len(value) != size {
+				if size := idSize(string(field.Name())); size != 0 && !validID(value, size) {
 					return fmt.Errorf("invalid OTLP %s", field.Name())
 				}
 			}
