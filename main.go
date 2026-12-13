@@ -101,16 +101,16 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer, diag *
 
 	// Give interrupted writers and followers time to publish their final
 	// state. An inherited descriptor can stay blocked even after Close.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	done := make(chan error, 1)
 	go func() { done <- execute(ctx, o, in, out) }()
 	select {
 	case err := <-done:
 		return err
 	case sig := <-signals:
-		cancel()
 		cause := interrupted(sig.(syscall.Signal))
+		cancel(cause)
 		select {
 		case err := <-done:
 			return errors.Join(cause, err)
@@ -176,7 +176,11 @@ func write(ctx context.Context, o *options, paths []string, in io.Reader) error 
 	if running {
 		err = errors.Join(err, telemetry.ErrRunning)
 	}
-	return r.finish(r.seal(w, err), o.reportFile)
+	err = r.seal(w, err)
+	if sig, ok := errors.AsType[interrupted](context.Cause(ctx)); ok {
+		r.InterruptedBy = int(sig)
+	}
+	return r.finish(err, o.reportFile)
 }
 
 // Ignore a downstream reader closing early, but keep independent errors

@@ -2793,8 +2793,10 @@ func TestInterruptWrite(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	readFile(t, dir, "incomplete")
-	if r := c.check(2, "", "report", dir); !strings.Contains(r.out, `"capture":"incomplete"`) || !strings.Contains(r.out, `"logs":1`) {
-		t.Fatal(r)
+	var saved report
+	must(t, json.Unmarshal([]byte(c.check(2, "", "report", dir).out), &saved))
+	if saved.Capture != "incomplete" || saved.Logs != 1 || saved.InterruptedBy != int(syscall.SIGTERM) {
+		t.Fatalf("interrupted import: %+v", saved)
 	}
 	if r := c.check(2, "", "slice", dir); r.out != row+"\n" {
 		t.Fatal(r)
