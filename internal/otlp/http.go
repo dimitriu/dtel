@@ -2,33 +2,43 @@ package otlp
 
 import (
 	"compress/gzip"
+	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dimitriu/dtel/telemetry"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-const requestLimit = 4 << 20
+const (
+	requestLimit     = 4 << 20
+	decoders         = 4
+	admissionTimeout = 2 * time.Second
+)
 
 // Receiver owns the only writer for a run. Decode outside the write lock.
 // Limit simultaneous decodes separately from compressed and expanded bytes.
 type Receiver struct {
-	Originals io.Writer // optional, set before ServeHTTP
-	writer    *telemetry.Writer
-	slots     chan struct{}
-	mu        sync.Mutex
-	rejected  int
-	retained  int64
-	failure   error
-	closed    bool
+	Originals      io.Writer // optional, set before ServeHTTP
+	writer         *telemetry.Writer
+	slots          chan struct{}
+	mu             sync.Mutex
+	rejected       int
+	firstRejection string
+	retained       int64
+	failure        error
+	closed         bool
 }
 
+// New creates a receiver for a single capture.
 func New(w *telemetry.Writer) *Receiver {
-	return &Receiver{writer: w, slots: make(chan struct{}, 4)}
+	return &Receiver{writer: w, slots: make(chan struct{}, decoders)}
 }
 
 // Finish excludes further appends even if HTTP shutdown timed out.
@@ -36,20 +46,31 @@ func (r *Receiver) Finish() (int, int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
-	return r.rejected, r.retained, r.failure
+	err := r.failure
+	if r.rejected == 1 {
+		err = errors.Join(fmt.Errorf("1 rejected request (%s)", r.firstRejection), err)
+	} else if r.rejected > 1 {
+		err = errors.Join(fmt.Errorf("%d rejected requests (first: %s)", r.rejected, r.firstRejection), err)
+	}
+	return r.rejected, r.retained, err
 }
 
+// ServeHTTP acknowledges a protobuf export after publishing all its rows.
 func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/x-protobuf")
 	media, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
 	path := req.URL.Path
-	signal := path == "/v1/logs" || path == "/v1/traces" || path == "/v1/metrics"
+	signal := slices.Contains(routes, path)
 	// Health checks on unrelated paths are not export attempts.
 	probe := (req.Method == "GET" || req.Method == "HEAD" || req.Method == "OPTIONS") &&
 		!signal && media != "application/x-protobuf" && req.ContentLength == 0
 	reject := func(status, code int, msg string) {
 		if !probe {
 			r.mu.Lock()
+			if r.rejected == 0 {
+				// Keep diagnostics bounded and omit query strings and headers.
+				r.firstRejection = fmt.Sprintf("HTTP %d %.96q: %.200s", status, path, msg)
+			}
 			r.rejected++
 			r.mu.Unlock()
 		}
@@ -71,44 +92,64 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		reject(415, 3, "expected application/x-protobuf")
 		return
 	}
+	if req.ContentLength > requestLimit {
+		reject(413, 8, "request exceeds 4 MiB")
+		return
+	}
+	// Wait out short bursts without buffering any additional bodies.
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
-	default:
+	case <-req.Context().Done():
+		reject(408, 4, "request canceled")
+		return
+	case <-time.After(admissionTimeout):
 		reject(503, 14, "receiver busy")
 		return
 	}
+	b, err := readBody(w, req)
+	if _, oversized := errors.AsType[*http.MaxBytesError](err); oversized || len(b) > requestLimit {
+		reject(413, 8, "request exceeds 4 MiB")
+		return
+	}
+	if errors.Is(err, errCompression) {
+		reject(415, 3, err.Error())
+		return
+	}
+	if err != nil {
+		reject(400, 3, "invalid request body")
+		return
+	}
+	records, err := Decode(path, b)
+	if err != nil {
+		reject(400, 3, err.Error())
+		return
+	}
+	if !r.append(records, path, b) {
+		reject(500, 13, "storage unavailable")
+		return
+	}
+	// An empty protobuf Export...ServiceResponse signals full acceptance.
+	w.WriteHeader(http.StatusOK)
+}
+
+var errCompression = errors.New("unsupported compression")
+
+func readBody(w http.ResponseWriter, req *http.Request) ([]byte, error) {
 	var src io.Reader = http.MaxBytesReader(w, req.Body, requestLimit)
 	switch strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding"))) {
 	case "", "identity":
 	case "gzip", "x-gzip":
 		gz, err := gzip.NewReader(src)
 		if err != nil {
-			reject(400, 3, "invalid gzip header")
-			return
+			return nil, err
 		}
 		defer gz.Close()
 		src = gz
 	default:
-		reject(415, 3, "unsupported compression")
-		return
+		return nil, errCompression
 	}
-	b, err := io.ReadAll(io.LimitReader(src, requestLimit+1))
-	if err != nil || len(b) > requestLimit {
-		reject(400, 3, "invalid or oversized request")
-		return
-	}
-	records, err := batch(req.URL.Path, b)
-	if err != nil {
-		reject(400, 3, "invalid or oversized export")
-		return
-	}
-	if !r.append(records, req.URL.Path, b) {
-		reject(500, 13, "storage unavailable")
-		return
-	}
-	// An empty protobuf Export...ServiceResponse signals full acceptance.
-	w.WriteHeader(http.StatusOK)
+	return io.ReadAll(io.LimitReader(src, requestLimit+1))
 }
 
 func (r *Receiver) append(records []telemetry.Record, path string, body []byte) bool {

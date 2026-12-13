@@ -23,24 +23,25 @@ var ErrIncomplete = errors.New("directory is not finalized")
 // ScanDir reads log, span, then metric rows with a single shared limit.
 // Unsealed directories yield only published frames and return ErrIncomplete.
 func ScanDir(ctx context.Context, dir string, q Query, yield func(Record) error) error {
-	return scanDir(ctx, dir, &q, yield, make(map[string]cursor))
+	return scanDir(ctx, dir, &scan{Query: q}, yield, make(map[string]cursor))
 }
 
 type cursor struct{ offset, index int64 }
 
 // FollowDir advances a separate cursor for each signal. Only complete
 // published index entries count. A sealed run receives one final pass.
-func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yield func(Record) error, progress func() error) error {
+func FollowDir(ctx context.Context, dir string, query Query, idle time.Duration, yield func(Record) error, progress func() error) error {
 	if idle < 0 {
 		return errors.New("expected a nonnegative idle timeout")
 	}
+	q := scan{Query: query}
 	positions := make(map[string]cursor)
 	last := time.Now()
 	var previous, activity int64
 	for {
 		// Check before scanning so the last pass includes every frame
 		// flushed by Abort, even if the writer stops during this pass.
-		_, markerErr := os.Stat(filepath.Join(dir, "incomplete"))
+		_, markerErr := os.Stat(filepath.Join(dir, incompleteFile))
 		if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
 			return markerErr
 		}
@@ -48,7 +49,7 @@ func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yie
 		if !errors.Is(err, ErrIncomplete) {
 			return err
 		}
-		if q.Limit < 0 {
+		if q.done() {
 			return nil
 		}
 		var selected, other int64
@@ -65,7 +66,7 @@ func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yie
 				}
 			}
 		}
-		if selected != previous {
+		if progress != nil && selected != previous {
 			if err := progress(); err != nil {
 				return err
 			}
@@ -89,14 +90,14 @@ func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yie
 	}
 }
 
-func scanDir(ctx context.Context, dir string, q *Query, yield func(Record) error, positions map[string]cursor) error {
+func scanDir(ctx context.Context, dir string, q *scan, yield func(Record) error, positions map[string]cursor) error {
 	if err := q.Validate(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	b, err := os.ReadFile(filepath.Join(dir, manifestFile))
 	var manifest map[string]seal
 	if err == nil {
 		if err := json.Unmarshal(b, &manifest); err != nil {
@@ -135,7 +136,7 @@ func scanDir(ctx context.Context, dir string, q *Query, yield func(Record) error
 		if err != nil {
 			return fmt.Errorf("%s: %w", signal, err)
 		}
-		if q.Limit < 0 {
+		if q.done() {
 			break
 		}
 	}
@@ -156,7 +157,7 @@ func validIndex(idx *os.File, meta seal) bool {
 	return err == nil && meta.Index == fmt.Sprintf("%x", h.Sum(nil))
 }
 
-func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path string, meta seal, sealed bool, yield func(Record) error, pos *cursor) error {
+func (q *scan) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path string, meta seal, sealed bool, yield func(Record) error, pos *cursor) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -197,7 +198,7 @@ func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path st
 		}
 		var e [entrySize]byte
 		if _, err := io.ReadFull(in, e[:]); err != nil {
-			if !sealed && (err == io.EOF || err == io.ErrUnexpectedEOF) {
+			if !sealed && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
 				return nil
 			}
 			return fmt.Errorf("index at data offset %d: %w", off, err)
@@ -234,7 +235,7 @@ func (q *Query) frames(ctx context.Context, d *zstd.Decoder, f *os.File, path st
 		if err := q.lines(ctx, bytes.NewReader(plain), yield); err != nil {
 			return fmt.Errorf("frame at %d: %w", start, err)
 		}
-		if q.Limit < 0 {
+		if q.done() {
 			break
 		}
 	}

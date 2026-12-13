@@ -29,12 +29,17 @@ Read the capture directory from job.json to select just that run.
 
     run=$(jq -er '.directory' job.json)
     dtel report "$run"
-    dtel compact "$run"
+    dtel stats "$run"
     dtel -f "$run" 'ERROR'
     dtel csv --signal span --fields service,name,duration_ns "$run" > spans.csv
 
 Save the capture directory and spans.csv as CI artifacts. The report
-records the command's exit code and the capture status separately.
+records the command's exit code and capture status separately. Run
+stats on any selection to see counts for logs, spans, failed spans
+and metrics, along with the earliest and latest timestamps.
+
+In v0.1.2, stats replaces compact. Update scripts and hooks to use
+the new name. To search for the word "stats", use dtel --regexp stats.
 
 dtel preserves a failing command's exit status. Otherwise, a signal
 that interrupts dtel's own work returns 128 plus the signal number
@@ -66,22 +71,31 @@ A service that's already running keeps its own settings. Console output
 stays on stdout and stderr. If the capture is empty, check that the SDK
 uses the local endpoint and flushes before the process exits.
 
-A rejected export leaves the capture incomplete, even if a retry succeeds.
-This includes a POST to the wrong path or a wrong method on a signal
-path. An empty GET to / for a health check leaves the capture alone.
+dtel processes up to four exports at a time. If no slot opens within
+two seconds, the receiver returns HTTP 503. A rejected export leaves
+the capture incomplete, even if a retry succeeds. Check stderr for
+the first rejection's path, HTTP status and reason. An empty GET to /
+for a health check leaves the capture alone.
 
-Each request must fit all limits. The body can be up to 4 MiB before
-and after decompression. dtel accepts up to 50,000 records, 200,000
+The body must fit in 4 MiB before and after decompression. Larger
+bodies receive HTTP 413. dtel accepts up to 50,000 records, 200,000
 messages including nested objects, 200,000 repeated scalar values and
 64 levels of nesting. Normalized rows can use up to 8 MiB each and
 16 MiB in total. The same limits apply to OTLP JSON imports.
+Record timestamps must fit signed 64-bit Unix nanoseconds.
+
+Searchable span rows omit events and links. Use --preserve-otlp
+to keep the original exports for replay, including exception events.
 
 Without a controlling terminal, dtel forwards INT, TERM, HUP and QUIT
 to the command's process group. The group has five seconds to finish,
 even if the main command exits sooner. A second signal forces a stop.
-dtel honors an inherited ignored HUP. With a terminal, the command stays
-in the same group and receives Ctrl+C and Ctrl+\ directly, even with
-redirected stdin. dtel forwards TERM and HUP to the command.
+dtel respects inherited settings that ignore INT or HUP.
+
+With a terminal, the command receives Ctrl+C and Ctrl+\ directly.
+dtel gives it five seconds to exit before forwarding INT or QUIT
+to a still-running command. To signal the command immediately from
+a script, send TERM to dtel.
 
 Each capture starts one short-lived copy of dtel to watch the wrapper.
 If the wrapper is killed, the watcher stops the active command and hooks
@@ -121,6 +135,13 @@ values become quoted empty strings.
 
     dtel --signal log 'timeout' | dtel csv --fields ts,service,body -
 
+To see which operations failed most often, group the failed spans
+by service and operation in the shell.
+
+    dtel slice --signal span "$run" |
+      jq -r 'select(.status == "ERROR") | [.service, .name] | @tsv' |
+      sort | uniq -c | sort -rn
+
 See the [export recipes](scripts/README.md#export-recipes) for SQLite,
 PostgreSQL and Parquet.
 
@@ -129,10 +150,14 @@ Follow a run
 ------------
 
 Set run to the directory printed at startup. Use slice to follow new
-records or compact to watch the counts. Both finish when the run closes.
+records or stats to watch the counts. Both finish when the run closes.
 
     dtel slice --follow "$run"
-    dtel compact --follow "$run"
+    dtel stats --follow "$run"
+
+On interruption, stats emits a final line with state "incomplete".
+An interrupted write saves the rows received so far and marks its
+report incomplete.
 
 Outside a wrapped run, five idle minutes end the command with status 2.
 A frame from any signal resets the timer, even with --signal. Use
@@ -143,7 +168,7 @@ To save progress automatically, make .dtel/after-start executable with
 the following contents.
 
     #!/bin/sh
-    exec "$DTEL_BIN" compact --follow > "$DTEL_DIR/summary.ndjson"
+    exec "$DTEL_BIN" stats --follow > "$DTEL_DIR/stats.ndjson"
 
 Enable hooks only for a project you trust.
 

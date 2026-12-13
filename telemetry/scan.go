@@ -131,15 +131,23 @@ func Scan(ctx context.Context, src io.Reader, q Query, yield func(Record) error)
 		defer d.Close()
 		in = d
 	}
-	return q.lines(ctx, in, yield)
+	s := scan{Query: q}
+	return s.lines(ctx, in, yield)
 }
 
 func decoder(src io.Reader) (*zstd.Decoder, error) {
 	return zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(32<<20))
 }
 
-// lines consumes the query's remaining limit across file and frame boundaries.
-func (q *Query) lines(ctx context.Context, src io.Reader, yield func(Record) error) error {
+// Keep progress across frames without changing the caller's filters.
+type scan struct {
+	Query
+	count int
+}
+
+func (q *scan) done() bool { return q.Limit > 0 && q.count >= q.Limit }
+
+func (q *scan) lines(ctx context.Context, src io.Reader, yield func(Record) error) error {
 	s := bufio.NewScanner(src)
 	var buf [4096]byte
 	s.Buffer(buf[:], maxRow+2)
@@ -160,12 +168,9 @@ func (q *Query) lines(ctx context.Context, src io.Reader, yield func(Record) err
 		if err := yield(r); err != nil {
 			return err
 		}
-		if q.Limit > 0 {
-			q.Limit--
-			if q.Limit == 0 {
-				q.Limit = -1 // exhausted, distinct from an unlimited query
-				return nil
-			}
+		q.count++
+		if q.done() {
+			return nil
 		}
 	}
 }

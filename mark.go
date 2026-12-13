@@ -12,13 +12,13 @@ import (
 )
 
 // Each marker owns one file, so parallel tests and retries can share a name.
-func (o *options) mark(out io.Writer) error {
+func mark(o *options, out io.Writer) error {
 	dir := os.Getenv("DTEL_DIR")
 	if dir == "" || os.Getenv("DTEL_ID") != filepath.Base(dir) {
 		return errors.New("mark requires a wrapped command")
 	}
 	path := filepath.Join(dir, "markers")
-	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	trace := o.query.TraceID

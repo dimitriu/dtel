@@ -3,7 +3,7 @@
 set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-go test -count=1 -coverpkg=./... -coverprofile="$dir/cli.out" .
+go test -count=1 -skip '^Fuzz' -coverpkg=./... -coverprofile="$dir/cli.out" .
 go tool cover -func="$dir/cli.out" > "$dir/functions"
 awk '
   $1 == "total:" {print; next}

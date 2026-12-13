@@ -40,7 +40,7 @@ func (s *supervisor) startHook(name string, env []string) *hook {
 	}
 	cmd := exec.Command(path)
 	cmd.Env = env
-	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.Stdout, cmd.Stderr = s.stderr, s.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err = cmd.Start(); err != nil {
 		h.done <- err
@@ -70,6 +70,11 @@ func (s *supervisor) waitHook(h *hook) error {
 		case sig := <-s.signals:
 			if s.interruption == nil {
 				s.interruption = interrupted(sig.(syscall.Signal))
+				// A terminal interrupt can reach dtel just after the
+				// child exits. Let after-exit finish within its deadline.
+				if h.name == "after-exit" && (sig == os.Interrupt || sig == syscall.SIGQUIT) {
+					continue
+				}
 				// Give after-start a chance to clean up on the first
 				// signal during its final wait. A second forces a stop.
 				if h.name == "after-start" {

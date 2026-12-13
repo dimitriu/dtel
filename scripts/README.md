@@ -69,9 +69,12 @@ a supported host and a C compiler.
     go test -count=1 ./...
     CGO_ENABLED=1 go test -race -count=1 ./...
     sh scripts/coverage.sh
+    go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 5s .
+    go test -run '^$' -fuzz '^FuzzBatch$' -fuzztime 5s .
 
 The coverage script runs the CLI suite through main and lists any
-production function that the suite never reached.
+production function that the suite never reached. It excludes the
+fuzzers, which run in-process for coverage feedback.
 
 The integration tests are opt-in locally. They need the .NET 11 SDK with NuGet access
 or cached packages, or the database tools on PATH. The export test uses
@@ -89,6 +92,14 @@ Tail time runs from just before the producer exits until dtel returns.
 
 
 # Release archives
+
+GitHub runs the suite when a merge commit lands on main. For a release,
+sign the merge commit and tag it, then push both refs together. A tag
+pushed on its own does not start a workflow.
+
+    git merge --no-ff -S release-branch
+    git tag -s vX.Y.Z -m "dtel vX.Y.Z"
+    git push --atomic origin main refs/tags/vX.Y.Z
 
 Build and verify all seven archives, or repeat just the verification.
 
@@ -110,5 +121,6 @@ directory containing the archive. Go is unnecessary on that machine.
     sh smoke.sh ./dtel
 
 The smoke test checks the version, wraps a command, reads its report,
-imports a log, searches it, exports CSV and checks the summary. It uses
-a temporary store and exits with status zero on success.
+imports a log, searches it, exports CSV and checks stats. When curl is
+available it also sends a protobuf export to the local receiver. It
+uses a temporary store and exits with status zero on success.
