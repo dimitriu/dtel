@@ -39,10 +39,15 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 op
   (cd "$stage" && ./archive dtel LICENSE README.md scripts/README.md THIRD_PARTY_NOTICES smoke.sh) > "$out/$name.tar.gz"
 done
 cd "$out"
+set -- dtel-*.tar.gz
+if [ "$#" -ne 7 ]; then
+  echo "unexpected archives in $out, use a clean output directory" >&2
+  exit 1
+fi
 if command -v sha256sum >/dev/null; then
-  sha256sum dtel-*.tar.gz > SHA256SUMS
+  sha256sum "$@" > SHA256SUMS
 else
-  shasum -a 256 dtel-*.tar.gz > SHA256SUMS
+  shasum -a 256 "$@" > SHA256SUMS
 fi
 
 cd ../..

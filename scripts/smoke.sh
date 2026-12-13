@@ -7,7 +7,12 @@ trap 'rm -rf "$work"' EXIT
 dtel() {
   env -i PATH="$PATH" DTEL_STORE="$work" "$bin" "$@"
 }
-dtel --version
+actual=$(dtel --version)
+echo "$actual"
+if [ "$#" -gt 1 ] && [ "$actual" != "dtel $2" ]; then
+  echo "expected dtel $2, got $actual" >&2
+  exit 1
+fi
 dtel --report-file "$work/job.json" -- true
 grep -q '"capture":"complete"' "$work/job.json"
 dtel report > "$work/result"

@@ -7,7 +7,7 @@ permissions:
 jobs:
   merge:
     timeout-minutes: 5
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       merged: ${{ steps.head.outputs.merged }}
       version: ${{ steps.head.outputs.version }}
@@ -36,7 +36,7 @@ jobs:
     if: needs.merge.outputs.merged == 'true'
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +50,7 @@ jobs:
           files=$(gofmt -l .)
           test -z "$files" || { echo "$files"; exit 1; }
       - name: Run required lint checks
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           tool=golangci-lint-2.15.0-linux-amd64
           curl -fsSL "https://github.com/golangci/golangci-lint/releases/download/v2.15.0/$tool.tar.gz" -o "$RUNNER_TEMP/lint.tar.gz"
@@ -59,17 +59,21 @@ jobs:
           "$RUNNER_TEMP/$tool/golangci-lint" run --config .golangci.yml ./...
           "$RUNNER_TEMP/$tool/golangci-lint" run --config .golangci.yml scripts/archive.go
       - name: Test minimum Go version
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: GOTOOLCHAIN=go$(awk '$1 == "go" {print $2}' go.mod) go test -count=1 ./...
       - run: go vet ./...
       - run: sh scripts/coverage.sh
       - run: go test -race -count=1 ./...
       - name: Fuzz NDJSON and protobuf
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
-          go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 5s .
-          go test -run '^$' -fuzz '^FuzzBatch$' -fuzztime 5s .
-      - run: |
+          for target in FuzzParse FuzzBatch; do
+            go test -list "^$target$" . | grep -Fx "$target"
+            go test -run '^$' -fuzz "^$target$" -fuzztime 5s .
+          done
+      - name: Smoke test untagged merges
+        if: needs.merge.outputs.version == ''
+        run: |
           CGO_ENABLED=0 go build -o dtel .
           sh scripts/smoke.sh ./dtel
   integrations:
@@ -103,17 +107,21 @@ jobs:
           DTEL_TEST_DOTNET: '1'
           DTEL_TEST_EXPORTS: '1'
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-        run: go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' .
-  release:
-    timeout-minutes: 20
-    concurrency: release-${{ github.sha }}
+        shell: bash
+        run: |
+          go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' . | tee "$RUNNER_TEMP/tests"
+          grep -F -- '--- PASS: TestDotnet (' "$RUNNER_TEMP/tests"
+          grep -F -- '--- PASS: TestDestinations (' "$RUNNER_TEMP/tests"
+
+  build:
+    timeout-minutes: 15
     needs: [merge, test, integrations]
     if: needs.merge.outputs.version != ''
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
       VERSION: ${{ needs.merge.outputs.version }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,11 +130,112 @@ jobs:
         with:
           go-version: '1.27.5'
       - run: sh scripts/release.sh "$VERSION"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archives-${{ github.run_attempt }}
+          path: dist/${{ env.VERSION }}/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  validate:
+    name: Validate ${{ matrix.os }}/${{ matrix.arch }}
+    needs: [merge, build]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux, arch: amd64, runner: ubuntu-24.04}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
+          - {os: darwin, arch: amd64, runner: macos-15-intel}
+          - {os: darwin, arch: arm64, runner: macos-15}
+          - {os: freebsd, arch: amd64, runner: ubuntu-24.04, bsd: '15.1'}
+          - {os: openbsd, arch: amd64, runner: ubuntu-24.04, bsd: '7.9'}
+          - {os: netbsd, arch: amd64, runner: ubuntu-24.04, bsd: '11.0'}
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.merge.outputs.version }}
+      TARGET: ${{ matrix.os }}-${{ matrix.arch }}
+    steps:
+      - if: matrix.bsd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.bsd
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+      - name: Check and extract the release archive
+        run: |
+          mkdir package
+          cd "$RUNNER_TEMP/archives"
+          shasum -a 256 -c SHA256SUMS
+          tar -xzf "dtel-$VERSION-$TARGET.tar.gz" -C "$GITHUB_WORKSPACE/package"
+      - name: Test the packaged binary
+        if: ${{ !matrix.bsd }}
+        run: |
+          command -v curl
+          sh package/smoke.sh ./package/dtel "$VERSION"
+      - name: Cross-compile the CLI tests
+        if: matrix.bsd
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
+        run: go test -c -o dtel.test .
+      - name: Boot the BSD guest
+        if: matrix.bsd
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os }}
+          architecture: x86-64
+          version: ${{ matrix.bsd }}
+          environment_variables: VERSION
+          shell: sh
+      - name: Test the packaged binary and CLI in BSD
+        if: matrix.bsd
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          set -eu
+          uname -smr
+          command -v curl
+          sh package/smoke.sh ./package/dtel "$VERSION"
+          "$PWD/dtel.test" -test.v -test.timeout=12m
+
+  release:
+    timeout-minutes: 10
+    concurrency: release-${{ github.sha }}
+    needs: [merge, build, validate]
+    if: needs.merge.outputs.version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.merge.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: dist/${{ env.VERSION }}
+          merge-multiple: true
       - name: Publish tag assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          test "$(git rev-parse "$VERSION^{commit}")" = "$GITHUB_SHA"
           cd "dist/$VERSION"
+          sha256sum --check SHA256SUMS
           if gh release view "$VERSION" >/dev/null 2>&1; then
             echo "Checking previously published assets for $VERSION"
             gh release download "$VERSION" --dir published

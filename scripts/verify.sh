@@ -9,11 +9,18 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 (
   cd "$out"
-  if command -v sha256sum >/dev/null; then
-    sha256sum -c SHA256SUMS
-  else
-    shasum -a 256 -c SHA256SUMS
+  export LC_ALL=C
+  set -- dtel-*.tar.gz
+  if [ "$#" -ne 7 ]; then
+    echo "expected exactly seven release archives, found $#" >&2
+    exit 1
   fi
+  if command -v sha256sum >/dev/null; then
+    sha256sum "$@" > "$stage/checksums"
+  else
+    shasum -a 256 "$@" > "$stage/checksums"
+  fi
+  cmp "$stage/checksums" SHA256SUMS
 )
 executed=false
 for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 openbsd-amd64 netbsd-amd64; do
@@ -29,8 +36,7 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 op
   grep -q 'CGO_ENABLED=0$' "$dir/build"
   if [ "$host" = "$target" ]; then
     echo "$target: running native smoke test"
-    test "$(env -i PATH="$PATH" "$dir/dtel" --version)" = "dtel $version"
-    sh "$dir/smoke.sh" "$dir/dtel"
+    sh "$dir/smoke.sh" "$dir/dtel" "$version"
     echo "$target: passed"
     executed=true
   else
