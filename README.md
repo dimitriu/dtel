@@ -36,8 +36,10 @@ Read the capture directory from job.json to select just that run.
     dtel csv --signal span --fields service,name,duration_ns "$run" > spans.csv
 
 Save the capture directory and spans.csv as CI artifacts. The report
-records exit_code and capture separately. A failed hook or process
-watcher sets hook_failed or supervision_failed even if capture succeeded.
+records the command's exit_code and the capture outcome separately.
+If dtel receives a signal before publishing the report, interrupted_by
+holds its number. A failed hook or watcher sets hook_failed or
+supervision_failed even if capture succeeded.
 
 Run stats on any selection for counts (logs, spans, span_errors, metrics)
 and state (running, complete or incomplete). first_ts and last_ts are
@@ -50,9 +52,11 @@ dtel preserves a failing command's exit status. Otherwise, a signal
 that interrupts dtel's own work returns 128 plus the signal number
 (143 for SIGTERM). A capture, hook, watcher or report error returns 2.
 
-A search with no matches returns 0. Reading an incomplete run can
-yield partial results and return 2. A read error stops the scan. Use
---signal to read intact signals separately. Check pipeline status in CI.
+A search with no matches returns 0. A live run returns its published
+rows so far and stats reports "running". A failed or abandoned capture
+can still yield rows, but stats reports "incomplete" and dtel exits 2.
+A read error stops the scan. Use --signal to read intact signals
+separately. Check pipeline status in CI.
 
 
 What gets captured
@@ -77,31 +81,37 @@ A service that's already running keeps its own settings. Console output
 stays on stdout and stderr. If the capture is empty, check that the SDK
 uses the local endpoint and flushes before the process exits.
 
-dtel reads and decodes up to four exports at a time. If no slot opens
-within two seconds, the receiver returns HTTP 503. A rejected export
-leaves the capture incomplete, even if a retry succeeds. Check stderr
+Each of the four receiver slots stays occupied from the first body
+read through publication. If no slot opens within two seconds, the
+receiver returns HTTP 503. A rejected export leaves the capture
+incomplete, even if a retry succeeds. Check stderr
 for the first rejection's path, HTTP status and reason. The count excludes
 empty GET, HEAD and OPTIONS probes without a protobuf content type and
-requests the HTTP server rejects before they reach the receiver.
+requests the HTTP server rejects before they reach the receiver. If
+shutdown times out, the count only covers rejections recorded so far.
 
 The body must fit in 4 MiB before and after decompression. Larger
 bodies receive HTTP 413. dtel accepts up to 50,000 records, 200,000
 messages including nested objects, 200,000 repeated scalar values and
 64 levels of nesting. Normalized rows can use up to 8 MiB each and
 16 MiB in total. The same limits apply to OTLP JSON imports.
-Record timestamps must fit signed 64-bit Unix nanoseconds. Nonempty
-trace IDs must be 16 bytes, span and parent IDs 8 bytes.
+Record timestamps must fit signed 64-bit Unix nanoseconds. OTLP spans
+require a 16-byte trace ID and an 8-byte span ID. Optional IDs use
+the same sizes. IDs must be nonzero. A malformed record, including
+an invalid UTF-8 string or a metric without data, fails the whole batch.
 
-Searchable rows omit span events and links, trace state, flags, drop
-counts and some schema, scope and metric metadata. Use --preserve-otlp
-to keep the original exports for replay, including exception events.
+Searchable rows omit span events and links, trace state, log and span
+flags, drop counts and some schema, scope and metric metadata. Metric
+points keep their flags. Use --preserve-otlp to keep the original
+exports for replay, including exception events.
 See [row formats](scripts/README.md#row-formats) for value conversions.
 
 Without a controlling terminal, dtel forwards INT, TERM, HUP and QUIT
 to the command's process group. The group has five seconds to finish,
 even if the main command exits sooner. A second signal forces a stop.
 dtel respects inherited settings that ignore INT or HUP. It always
-handles TERM and QUIT.
+handles TERM and QUIT. The child can receive the default dispositions
+for TERM and PIPE even if the invoking shell ignored them.
 
 With a terminal, the command receives Ctrl+C and Ctrl+\ directly.
 dtel gives it five seconds to exit before forwarding INT or QUIT
@@ -144,9 +154,9 @@ search several inputs in order, or use -f - to read from stdin.
     dtel --signal log | dtel -f - 'timeout'
 
 To choose CSV columns, pass their names in order. Missing, null and empty
-values become quoted empty strings. CSV preserves untrusted text.
-When opening it in a spreadsheet, import columns as text and disable
-formula evaluation.
+values become quoted empty strings. CSV preserves formula prefixes
+and embedded NUL bytes. Import untrusted columns as text with formulas
+disabled. See the [spreadsheet recipe](scripts/README.md#spreadsheet-export).
 
     dtel --signal log 'timeout' | dtel csv --fields ts,service,body -
 
@@ -166,6 +176,9 @@ Follow a run
 
 Set run to the directory printed at startup. Use slice to follow new
 records or stats to watch the counts. Both finish when the run closes.
+Inside a wrapped command or hook, slice, stats, csv and report default
+to the current run. Use stats for a snapshot. The final report becomes
+available after the hooks finish. An explicit --store selects the store.
 
     dtel slice --follow "$run"
     dtel stats --follow "$run"
@@ -186,7 +199,8 @@ the following contents.
     #!/bin/sh
     exec "$DTEL_BIN" stats --follow > "$DTEL_DIR/stats.ndjson"
 
-Enable hooks only for a project you trust.
+Enable hooks only for a project you trust. Use regular executable
+files for hooks. dtel rejects symlinks.
 
     chmod +x .dtel/after-start
     dtel --hooks .dtel -- ./integration.sh
@@ -236,8 +250,18 @@ your CI secrets if required. Only submit sends the saved requests.
     dtel submit --endpoint "$CLICKSTACK_ENDPOINT" "$run"
 
 Use a base URL without credentials, query or fragment. dtel sends
-uncompressed batches and expects HTTP 200. Submission stops on the
-first failure. Repeating it can duplicate records.
+uncompressed batches in order and expects HTTP 200. For HTTP 408,
+429, 502, 503 or 504 it retries up to twice within a 15-second budget
+per batch. If Retry-After exceeds the remaining time, dtel stops.
+
+If batch 3 failed before the collector accepted it, resume there.
+
+    dtel submit --endpoint "$CLICKSTACK_ENDPOINT" --from-batch 3 "$run"
+
+Batch numbers start at 1. The environment default is DTEL_FROM_BATCH.
+dtel verifies the full replay file before sending. A partial rejection or
+a lost response stops submission. Check what the collector accepted
+before resending that batch to avoid duplicates.
 
 
 Options and storage
@@ -245,6 +269,8 @@ Options and storage
 
 Each capture or write creates a unique directory in /tmp and prints its
 path to stderr. The wrapped command receives that path in DTEL_DIR.
+Use a local filesystem with advisory locking. Each writer locks only
+its run directory. Readers check the lock without waiting.
 Set DTEL_STORE to keep a job's runs together. Add --debug to see which
 inputs dtel reads.
 

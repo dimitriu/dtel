@@ -31,7 +31,9 @@ if command -v curl >/dev/null 2>&1; then
   dtel --report-file "$work/export.json" -- sh -ec '
     curl -qfsS --max-time 5 -H "Content-Type: application/x-protobuf" \
       --data-binary "@$1" "$DTEL_ENDPOINT/v1/logs"
-  ' sh "$work/log.pb"
+    "$DTEL_BIN" stats
+  ' sh "$work/log.pb" > "$work/snapshot"
+  grep -q '"state":"running","logs":1' "$work/snapshot"
   grep -q '"logs":1' "$work/export.json"
   dtel --signal log '"ts":"42"' > "$work/result"
   grep -q '"ts_source":"observed"' "$work/result"

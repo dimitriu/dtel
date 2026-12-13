@@ -3,8 +3,7 @@
 Select one capture and choose the columns before exporting. Use text for
 timestamps and identifiers to keep every digit. CSV preserves formula
 prefixes such as =, +, - and @, as well as embedded NUL bytes. Import
-untrusted data as text with spreadsheet formulas disabled. Check for NULs
-before loading into a database that rejects them.
+untrusted data as text with spreadsheet formulas disabled.
 
     run=$(jq -er '.directory' job.json)
     dtel -f "$run" csv --signal log --fields ts,service,trace_id,body > records.csv
@@ -21,12 +20,30 @@ those strings in Parquet, disable quoted nulls in DuckDB.
         all_varchar=true, allow_quoted_nulls=false)
     ) TO 'records.parquet' (FORMAT PARQUET)"
 
-To query a temporary table in an existing PostgreSQL session, run
-these commands in psql from the directory containing records.csv.
+[PostgreSQL text columns](https://www.postgresql.org/docs/current/datatype-character.html)
+cannot store NUL bytes. If removing those bytes is acceptable, create
+a separate copy for PostgreSQL.
+
+    LC_ALL=C tr -d '\000' < records.csv > postgres.csv
+
+Run these commands in psql from the directory containing postgres.csv.
 
     CREATE TEMP TABLE logs(ts text, service text, trace_id text, body text);
-    \copy logs FROM 'records.csv' WITH (FORMAT csv, HEADER true)
+    \copy logs FROM 'postgres.csv' WITH (FORMAT csv, HEADER true)
     SELECT * FROM logs;
+
+
+# Spreadsheet export
+
+For a copy intended for reading, prefix each value with its field name.
+This keeps a formula prefix in the data away from the start of the cell.
+The original capture stays unchanged.
+
+    dtel slice --signal log "$run" |
+      jq -r '["ts=\(.ts)", "service=\(.service)", "body=\(.body)"] | @csv' > review.csv
+
+Keep formula evaluation disabled for untrusted data. Spreadsheet programs
+vary in how they handle [CSV formulas](https://owasp.org/www-community/attacks/CSV_Injection).
 
 
 # Row formats
@@ -135,20 +152,30 @@ archive and its checksums. Set version to a specific tag to pin a CI job.
 
 # Release archives
 
-Run the tests above and build all seven archives before merging.
-GitHub runs the suite only when the tip of main is a merge commit.
-Direct pushes, fast-forwards and squash merges skip the suite.
+To validate a branch already on GitHub, dispatch the full suite manually.
+Manual runs build dev archives with read-only permissions and cannot publish.
 
-For a release, use one vX.Y.Z tag with three numeric components.
-Include migration notes in its message. Push both refs together.
+    gh workflow run release.yml --ref release-branch
+
+Automatic checks run on merge commits at the tip of main. Direct pushes,
+fast-forwards and squash merges skip them. Push the merge first and wait
+for all seven targets, the native test suite and integrations to pass.
 
     git merge --no-ff -S release-branch
-    git tag -s vX.Y.Z
-    git push --atomic origin main refs/tags/vX.Y.Z
+    git push origin main
 
-A tag alone starts no workflow. For a late tag, rerun all jobs on
-the original main run so the merge check can see it. Reruns verify
-existing assets. If a code change is needed, use a new version.
+Tag that exact merge with one vX.Y.Z tag and include migration notes in
+the tag message. A tag push alone starts no workflow. Rerun all jobs on
+the original main push to build, validate and publish the tagged version.
+
+    git tag -s vX.Y.Z MERGE_SHA
+    git push origin refs/tags/vX.Y.Z
+    gh run rerun MAIN_RUN_ID
+
+GitHub [accepts reruns for 30 days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+Build artifacts expire after one day. Rerun all jobs to recreate them.
+Reruns verify existing assets. If a code change is needed after tagging,
+use a new version.
 
 Build all seven archives with the release toolchain, or repeat just
 the verification. Versioned builds select Go 1.27.5 automatically.
@@ -164,11 +191,11 @@ Verification requires exactly seven archives, checks SHA256SUMS and
 reads each binary's build settings with go version -m. Locally it runs
 the smoke test only for the host's matching binary.
 
-For a tagged merge, GitHub builds the archives once. Linux and macOS
+GitHub builds the archives once per full run. Linux and macOS
 runners and FreeBSD, OpenBSD and NetBSD guests check the packaged
 version and run the smoke test with curl. The BSD guests also run the
-cross-compiled CLI tests. Publication uses the same archives and waits
-for all seven targets to pass.
+cross-compiled CLI tests, including the terminal and signal tests.
+Only a tagged merge can publish the validated archives.
 
 To test another target, copy its verified archive to a matching machine
 or VM. For example, on FreeBSD amd64, run the following in a fresh

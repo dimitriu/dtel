@@ -1,15 +1,15 @@
 name: Test and release
 on:
+  workflow_dispatch:
   push:
     branches: [main]
 permissions:
   contents: read
 jobs:
-  merge:
+  plan:
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     outputs:
-      merged: ${{ steps.head.outputs.merged }}
       version: ${{ steps.head.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -17,23 +17,28 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: head
-        name: Check for a merge commit and its release tag
+        name: Select a validation build or a tagged merge
         run: |
-          if ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
-            echo "::notice::No merge commit at the tip of main. Tests and release skipped."
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "version=dev" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "merged=true" >> "$GITHUB_OUTPUT"
-          versions=$(git tag --points-at HEAD | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/')
-          if [[ "$versions" == *$'\n'* ]]; then
-            echo "::warning::Multiple release tags on this merge. Publication skipped."
-          elif [[ -n "$versions" ]]; then
-            echo "version=$versions" >> "$GITHUB_OUTPUT"
+          if ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "::warning::No merge commit at the tip of main. Tests and release skipped."
+            exit 0
           fi
+          version=dev
+          tags=$(git tag --points-at HEAD | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/')
+          if [[ "$tags" == *$'\n'* ]]; then
+            echo "::warning::Multiple release tags on this merge. Publication skipped."
+          elif [[ -n "$tags" ]]; then
+            version=$tags
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
   test:
     timeout-minutes: 20
-    needs: merge
-    if: needs.merge.outputs.merged == 'true'
+    needs: plan
+    if: needs.plan.outputs.version != ''
     strategy:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
@@ -71,15 +76,11 @@ jobs:
             go test -list "^$target$" . | grep -Fx "$target"
             go test -run '^$' -fuzz "^$target$" -fuzztime 5s .
           done
-      - name: Smoke test untagged merges
-        if: needs.merge.outputs.version == ''
-        run: |
-          CGO_ENABLED=0 go build -o dtel .
-          sh scripts/smoke.sh ./dtel
+
   integrations:
     timeout-minutes: 15
-    needs: merge
-    if: needs.merge.outputs.merged == 'true'
+    needs: plan
+    if: needs.plan.outputs.version != ''
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,12 +116,12 @@ jobs:
 
   build:
     timeout-minutes: 15
-    needs: [merge, test, integrations]
-    if: needs.merge.outputs.version != ''
+    needs: plan
+    if: needs.plan.outputs.version != ''
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
-      VERSION: ${{ needs.merge.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,7 +142,7 @@ jobs:
 
   validate:
     name: Validate ${{ matrix.os }}/${{ matrix.arch }}
-    needs: [merge, build]
+    needs: [plan, build]
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -156,7 +157,7 @@ jobs:
           - {os: netbsd, arch: amd64, runner: ubuntu-24.04, bsd: '11.0'}
     runs-on: ${{ matrix.runner }}
     env:
-      VERSION: ${{ needs.merge.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.os }}-${{ matrix.arch }}
     steps:
       - if: matrix.bsd
@@ -207,18 +208,24 @@ jobs:
           uname -smr
           command -v curl
           sh package/smoke.sh ./package/dtel "$VERSION"
-          "$PWD/dtel.test" -test.v -test.timeout=12m
+          if ! "$PWD/dtel.test" -test.v -test.timeout=12m > cli.log 2>&1; then
+            cat cli.log
+            exit 1
+          fi
+          cat cli.log
+          grep -F -- '--- PASS: TestRedirectedTerminal (' cli.log
+          grep -F -- '--- PASS: TestIgnoredSignals (' cli.log
 
   release:
     timeout-minutes: 10
     concurrency: release-${{ github.sha }}
-    needs: [merge, build, validate]
-    if: needs.merge.outputs.version != ''
+    needs: [plan, test, integrations, build, validate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.version, 'v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.merge.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
