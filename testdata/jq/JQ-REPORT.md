@@ -21,10 +21,9 @@ Date: 2026-12-13. Companion file: `JQ-REPORT-clickstack-catalogue.md`
 - Measured cost at 373,985 rows (180 MB of NDJSON): 0.06 s to 4.3 s per
   recipe. At 1,847,807 rows (889 MB): 0.03 s to 23.6 s. Time grew in
   proportion to row count.
-- Memory depends on the idiom. Recipes that aggregate while streaming peak
-  at 14 to 20 MB at every size tested. Recipes that collect rows for a
-  sort or join peaked at 92 to 232 MB at 374k rows and 449 to 1,138 MB at
-  1.85M rows.
+- Most streaming recipes peaked at 14 to 20 MB. At 1.85M rows, recipe 14
+  used 54 MB and recipe 15 used 80 MB. The largest sorts and joins peaked
+  at 92 to 232 MB at 374k rows and 449 to 1,138 MB at 1.85M rows.
 - What jq cannot recover is data dtel does not store. Span events and span
   links are not in dtel rows, so ClickStack queries on `Events.*` and
   `Links.*` have no equivalent (section 8).

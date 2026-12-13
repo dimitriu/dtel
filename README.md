@@ -13,14 +13,16 @@ dtel finishes the capture, prints a short report to stderr and exits.
     dtel: /tmp/59c1dc4652964ba8a90745b2a9871234
     dtel: exit=0 elapsed=2.341s logs=1482 spans=328 metrics=46 rejected=0
 
-Use -- to run a command, even a single word. dtel -- make runs make,
-while dtel make searches for "make". By default, a search covers all
-your runs in /tmp.
+Use -- to run a command. dtel -- make runs make, while dtel make
+searches for "make" across your runs in /tmp. Put options before the
+pattern and quote it. Outside built-in commands, dtel treats two or
+more arguments as a program and its arguments.
 
     dtel 'ERROR'
 
 In CI, keep each job's results separate. Add --report-file to the test
-step and give it a fresh path. dtel never overwrites an existing file.
+step and give it a fresh path on a filesystem that supports hard links.
+dtel never overwrites an existing file.
 
     dtel --report-file job.json -- ./integration.sh
 
@@ -34,8 +36,10 @@ Read the capture directory from job.json to select just that run.
     dtel csv --signal span --fields service,name,duration_ns "$run" > spans.csv
 
 Save the capture directory and spans.csv as CI artifacts. The report
-records the command's exit code and capture status separately. Run
-stats on any selection for counts (logs, spans, span_errors, metrics)
+records exit_code and capture separately. A failed hook or process
+watcher sets hook_failed or supervision_failed even if capture succeeded.
+
+Run stats on any selection for counts (logs, spans, span_errors, metrics)
 and state (running, complete or incomplete). first_ts and last_ts are
 Unix nanoseconds as strings, or null for an empty selection.
 
@@ -44,10 +48,11 @@ hooks. To search for either word, use --regexp stats or --regexp compact.
 
 dtel preserves a failing command's exit status. Otherwise, a signal
 that interrupts dtel's own work returns 128 plus the signal number
-(143 for SIGTERM). A capture, hook or report error returns 2.
+(143 for SIGTERM). A capture, hook, watcher or report error returns 2.
 
 A search with no matches returns 0. Reading an incomplete run can
-yield partial results and return 2. Check the pipeline status in CI.
+yield partial results and return 2. A read error stops the scan. Use
+--signal to read intact signals separately. Check pipeline status in CI.
 
 
 What gets captured
@@ -60,8 +65,8 @@ and sets the following OTLP variables for the test command.
     OTEL_EXPORTER_OTLP_ENDPOINT    Local address chosen by dtel
     OTEL_EXPORTER_OTLP_PROTOCOL    http/protobuf
 
-dtel clears inherited OTLP endpoints, protocol overrides and credentials.
-It leaves SDK enablement and exporter selection to your application.
+dtel clears inherited OTLP endpoints, protocol and compression overrides,
+and credentials. Your application still chooses which exporters to enable.
 Services started by the tests can inherit these settings. If your app
 uses different names, map them in integration.sh before starting it.
 
@@ -72,11 +77,12 @@ A service that's already running keeps its own settings. Console output
 stays on stdout and stderr. If the capture is empty, check that the SDK
 uses the local endpoint and flushes before the process exits.
 
-dtel processes up to four exports at a time. If no slot opens within
-two seconds, the receiver returns HTTP 503. A rejected export leaves
-the capture incomplete, even if a retry succeeds. Check stderr for
-the first rejection's path, HTTP status and reason. An empty GET to /
-for a health check leaves the capture alone.
+dtel reads and decodes up to four exports at a time. If no slot opens
+within two seconds, the receiver returns HTTP 503. A rejected export
+leaves the capture incomplete, even if a retry succeeds. Check stderr
+for the first rejection's path, HTTP status and reason. The count excludes
+empty GET, HEAD and OPTIONS probes without a protobuf content type and
+requests the HTTP server rejects before they reach the receiver.
 
 The body must fit in 4 MiB before and after decompression. Larger
 bodies receive HTTP 413. dtel accepts up to 50,000 records, 200,000
@@ -86,8 +92,10 @@ messages including nested objects, 200,000 repeated scalar values and
 Record timestamps must fit signed 64-bit Unix nanoseconds. Nonempty
 trace IDs must be 16 bytes, span and parent IDs 8 bytes.
 
-Searchable span rows omit events and links. Use --preserve-otlp
+Searchable rows omit span events and links, trace state, flags, drop
+counts and some schema, scope and metric metadata. Use --preserve-otlp
 to keep the original exports for replay, including exception events.
+See [row formats](scripts/README.md#row-formats) for value conversions.
 
 Without a controlling terminal, dtel forwards INT, TERM, HUP and QUIT
 to the command's process group. The group has five seconds to finish,
@@ -97,8 +105,10 @@ handles TERM and QUIT.
 
 With a terminal, the command receives Ctrl+C and Ctrl+\ directly.
 dtel gives it five seconds to exit before forwarding INT or QUIT
-to a still-running command. To signal the command immediately from
-a script, send TERM to dtel.
+to a still-running command, then waits five more seconds before forcing
+a stop. TERM and HUP go directly to the command. With a terminal, dtel
+only signals the direct child to avoid signalling the invoking shell.
+Commands and hooks must clean up their own background jobs before exit.
 
 Each capture starts one short-lived copy of dtel to watch the wrapper.
 If the wrapper is killed, the watcher stops the active command and hooks
@@ -134,7 +144,9 @@ search several inputs in order, or use -f - to read from stdin.
     dtel --signal log | dtel -f - 'timeout'
 
 To choose CSV columns, pass their names in order. Missing, null and empty
-values become quoted empty strings.
+values become quoted empty strings. CSV preserves untrusted text.
+When opening it in a spreadsheet, import columns as text and disable
+formula evaluation.
 
     dtel --signal log 'timeout' | dtel csv --fields ts,service,body -
 
@@ -223,7 +235,9 @@ your CI secrets if required. Only submit sends the saved requests.
     run=$(jq -er '.directory' replay.json)
     dtel submit --endpoint "$CLICKSTACK_ENDPOINT" "$run"
 
-Submission stops on the first failure. Repeating it can duplicate records.
+Use a base URL without credentials, query or fragment. dtel sends
+uncompressed batches and expects HTTP 200. Submission stops on the
+first failure. Repeating it can duplicate records.
 
 
 Options and storage
@@ -238,8 +252,9 @@ inputs dtel reads.
     dtel -- ./integration.sh
     dtel --debug 'ERROR'
 
-By default, write reads dtel NDJSON. Use --store to save matching
-records in a separate directory and read them back.
+By default, write reads one dtel JSON object per line. Blank lines
+are errors. Use --store to save matching records in a separate directory
+and read them back.
 
     dtel --signal log 'timeout' | dtel write --store timeouts -
     dtel --store timeouts slice --limit 5
@@ -277,8 +292,9 @@ $HOME/.local/bin to your PATH.
     install -m 755 dtel "$HOME/.local/bin/dtel"
     export PATH="$HOME/.local/bin:$PATH"
 
-For CI, put the binary for the runner's OS and architecture on its PATH.
-The runner needs neither Go nor a separate collector.
+For CI, [download and verify a release](scripts/README.md#download-a-release)
+for the runner's OS and architecture and put dtel on its PATH. The runner
+needs neither Go nor a separate collector.
 
 See [Testing](scripts/README.md#testing) and
 [Release archives](scripts/README.md#release-archives) to run the suite

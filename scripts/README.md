@@ -1,7 +1,10 @@
 # Export recipes
 
 Select one capture and choose the columns before exporting. Use text for
-timestamps and identifiers to keep every digit.
+timestamps and identifiers to keep every digit. CSV preserves formula
+prefixes such as =, +, - and @, as well as embedded NUL bytes. Import
+untrusted data as text with spreadsheet formulas disabled. Check for NULs
+before loading into a database that rejects them.
 
     run=$(jq -er '.directory' job.json)
     dtel -f "$run" csv --signal log --fields ts,service,trace_id,body > records.csv
@@ -24,6 +27,22 @@ these commands in psql from the directory containing records.csv.
     CREATE TEMP TABLE logs(ts text, service text, trace_id text, body text);
     \copy logs FROM 'records.csv' WITH (FORMAT csv, HEADER true)
     SELECT * FROM logs;
+
+
+# Row formats
+
+Each line of dtel NDJSON is a UTF-8 object with case-sensitive field
+names. Use v=1, signal (log, span or metric), ts (a decimal string of
+signed Unix nanoseconds without a plus sign or leading zeros), and
+objects for res and attr. For example,
+
+    {"v":1,"signal":"log","ts":"42","service":"checkout","body":"ok","res":{},"attr":{}}
+
+When converting OTLP, dtel uses base64 strings for bytes and strings for
+non-finite numbers. Integer metric samples are strings. Integer attributes
+and log bodies are JSON numbers, so use a reader that preserves 64-bit
+integers. For duplicate attribute keys, the last value wins. A span with
+no end time uses the receiver's time.
 
 
 # Import an OTLP JSON request
@@ -100,6 +119,20 @@ Tail time runs from just before the producer exits until dtel returns.
     DTEL_BENCH_ROWS=10000000 go test -run '^$' -bench Capture -benchtime=1x .
 
 
+# Download a release
+
+In an empty directory on Linux amd64, use the GitHub CLI to download one
+archive and its checksums. Set version to a specific tag to pin a CI job.
+
+    set -eu
+    version=$(gh release view -R dimitriu/dtel --json tagName --jq .tagName)
+    archive="dtel-$version-linux-amd64.tar.gz"
+    gh release download "$version" -R dimitriu/dtel -p "$archive" -p SHA256SUMS
+    awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c -
+    tar -xzf "$archive" dtel
+    ./dtel --version
+
+
 # Release archives
 
 Run the tests above and build all seven archives before merging.
@@ -127,18 +160,24 @@ Each archive in dist/dev is named dtel-dev-TARGET.tar.gz. The targets
 are linux-amd64, linux-arm64, darwin-amd64, darwin-arm64, freebsd-amd64,
 openbsd-amd64 and netbsd-amd64. Darwin means macOS.
 
-Verification checks SHA256SUMS and reads each binary's build settings
-with go version -m. The script runs only the host's matching binary.
-On other hosts it prints a notice after the static checks.
+Verification requires exactly seven archives, checks SHA256SUMS and
+reads each binary's build settings with go version -m. Locally it runs
+the smoke test only for the host's matching binary.
+
+For a tagged merge, GitHub builds the archives once. Linux and macOS
+runners and FreeBSD, OpenBSD and NetBSD guests check the packaged
+version and run the smoke test with curl. The BSD guests also run the
+cross-compiled CLI tests. Publication uses the same archives and waits
+for all seven targets to pass.
 
 To test another target, copy its verified archive to a matching machine
 or VM. For example, on FreeBSD amd64, run the following in a fresh
 directory containing the archive. Go is unnecessary on that machine.
 
     tar -xzf dtel-dev-freebsd-amd64.tar.gz
-    sh smoke.sh ./dtel
+    sh smoke.sh ./dtel dev
 
-The smoke test checks the version, wraps a command, reads its report,
-imports a log, searches it, exports CSV and checks stats. When curl is
-available it also sends a protobuf export to the local receiver. It
-uses a temporary store and exits with status zero on success.
+The smoke test checks the version against its second argument, wraps a
+command, reads its report, imports a log, searches it, exports CSV and
+checks stats. With curl available, it also sends a protobuf export to
+the local receiver. It uses a temporary store and exits zero on success.
