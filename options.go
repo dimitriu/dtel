@@ -53,10 +53,14 @@ Options
   --version             Print the build version.
   -h, --help            Print this help and exit.
 
-Inputs and filters for search, slice, compact, csv and write
-  --run-id ID           Select a run by its full ID within the store.
+Input selection
+  --run-id ID           Select one run in the store by its full ID for
+                        search, slice, compact, csv or report.
   -f, --input PATH      Run directory, NDJSON file, Zstd file or - for stdin.
-                        Repeat to read multiple inputs in order.
+                        Repeat to read multiple inputs in order. Use run
+                        directories for report and one directory for submit.
+
+Filters for search, slice, compact, csv and write
   --signal LIST         Comma-separated signals from log, span and metric.
   --service NAME        Match an exact service name.
   --trace ID            Match a 32-digit hexadecimal trace ID.
@@ -73,7 +77,8 @@ Command options
   --idle-timeout TIME   Stop after TIME without frames (5m, 0 inside a run).
                         Set 0 to wait until the run closes.
   --fields LIST         Required for csv. List top-level fields in order,
-                        separated by commas. Missing or null values are blank.
+                        separated by commas. Missing, null and empty values
+                        become quoted empty strings.
   --format FORMAT       For write, choose ndjson (default) or otlp-json.
                         Each OTLP input holds one request up to 4 MiB.
 
@@ -87,12 +92,14 @@ Arguments and defaults
   Without inputs, slice, compact and csv use the current run (DTEL_DIR),
   a configured store or stdin, in that order. Explicit --store wins. Write reads stdin.
   Configuration flags map to uppercase variables such as DTEL_SIGNAL.
-  --endpoint uses DTEL_SUBMIT_ENDPOINT. Help and version are CLI-only.
+  --endpoint uses DTEL_SUBMIT_ENDPOINT, cleared for the command and hooks.
+  Help and version are CLI-only.
   Arguments override defaults. Inputs replace the colon-separated DTEL_INPUT
   list. A pattern overrides DTEL_REGEXP.
 
 Exit status
-  A failed program keeps its exit status. dtel errors return 2.
+  A failed program keeps its exit status. Otherwise an interruption of
+  dtel returns 128 plus the signal number. Other dtel errors return 2.
   A successful search returns 0 even when nothing matches.
 
 Examples

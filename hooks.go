@@ -21,11 +21,11 @@ type hook struct {
 	done    chan error
 }
 
-func (o *options) startHook(name string, env []string) *hook {
-	if o.hooks == "" {
+func (s *supervisor) startHook(name string, env []string) *hook {
+	if s.hooks == "" {
 		return nil
 	}
-	path := filepath.Join(o.hooks, name)
+	path := filepath.Join(s.hooks, name)
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -47,30 +47,49 @@ func (o *options) startHook(name string, env []string) *hook {
 		return h
 	}
 	h.process = cmd.Process
-	go func() { h.done <- cmd.Wait() }()
+	s.track(-cmd.Process.Pid, true)
+	go func() {
+		err := cmd.Wait()
+		s.track(-cmd.Process.Pid, false)
+		h.done <- err
+	}()
 	return h
 }
 
-// The concurrent hook gets its shutdown allowance after the writer seals.
-func (h *hook) wait(timeout time.Duration, signals <-chan os.Signal) error {
+// Once the receiver is draining, let after-start finish against the
+// sealed run. A pending signal must not turn a successful hook into a failure.
+func (s *supervisor) waitHook(h *hook) error {
 	if h == nil {
 		return nil
 	}
-	var cause error
+	signals := s.signals
+	if h.name == "after-start" {
+		signals = nil
+	}
+	var err, cause error
 	select {
-	case err := <-h.done:
-		if err != nil {
-			return fmt.Errorf("%s hook: %v", h.name, err)
-		}
-		return nil
+	case err = <-h.done:
 	case sig := <-signals:
-		cause = interrupted(sig.(syscall.Signal))
-	case <-time.After(timeout):
-		cause = fmt.Errorf("timed out after %s", timeout)
+		s.interruption = interrupted(sig.(syscall.Signal))
+		cause = s.interruption
+	case <-time.After(s.hookTimeout):
+		cause = fmt.Errorf("timed out after %s", s.hookTimeout)
 	}
-	if h.process != nil {
-		_ = syscall.Kill(-h.process.Pid, syscall.SIGKILL)
+	if cause != nil {
+		select {
+		case err = <-h.done:
+		default:
+			if h.process != nil {
+				_ = syscall.Kill(-h.process.Pid, syscall.SIGKILL)
+			}
+			err = <-h.done
+			if err != nil {
+				return fmt.Errorf("%s hook: %v", h.name, cause)
+			}
+		}
 	}
-	<-h.done
-	return fmt.Errorf("%s hook %w", h.name, cause)
+	if err != nil {
+		return fmt.Errorf("%s hook: %v", h.name, err)
+	}
+	return nil
 }

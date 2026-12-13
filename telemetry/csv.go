@@ -1,23 +1,26 @@
 package telemetry
 
 import (
-	"encoding/csv"
+	"bufio"
 	"encoding/json"
 	"io"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // CSV projects top-level fields. Missing and null values become empty cells.
 type CSV struct {
-	dst    io.Writer
-	w      *csv.Writer
+	w      *bufio.Writer
 	fields []string
 	row    []string
 	err    error
 }
 
 func NewCSV(dst io.Writer, fields []string) *CSV {
-	w := csv.NewWriter(dst)
-	return &CSV{dst, w, fields, make([]string, len(fields)), w.Write(fields)}
+	c := &CSV{w: bufio.NewWriter(dst), fields: fields, row: make([]string, len(fields))}
+	c.err = c.write(fields)
+	return c
 }
 
 func (c *CSV) Append(r Record) error {
@@ -50,19 +53,28 @@ func (c *CSV) Append(r Record) error {
 			c.row[i] = string(v)
 		}
 	}
-	// A blank line is skipped by encoding/csv. Quote a lone empty cell.
-	if len(c.row) == 1 && c.row[0] == "" {
-		if err := c.Close(); err != nil {
-			return err
+	return c.write(c.row)
+}
+
+// Quote empty fields at every width. Otherwise CSV readers may skip a
+// single empty field or treat an unquoted empty cell as SQL NULL.
+func (c *CSV) write(fields []string) error {
+	for i, field := range fields {
+		if i > 0 {
+			c.w.WriteByte(',')
 		}
-		_, err := io.WriteString(c.dst, "\"\"\n")
-		return err
+		first, _ := utf8.DecodeRuneInString(field)
+		if field == "" || field == `\.` || unicode.IsSpace(first) || strings.ContainsAny(field, ",\"\r\n") {
+			c.w.WriteByte('"')
+			c.w.WriteString(strings.ReplaceAll(field, `"`, `""`))
+			c.w.WriteByte('"')
+		} else {
+			c.w.WriteString(field)
+		}
 	}
-	return c.w.Write(c.row)
+	// bufio retains the first write error.
+	return c.w.WriteByte('\n')
 }
 
 // Close flushes CSV output and leaves the underlying writer open.
-func (c *CSV) Close() error {
-	c.w.Flush()
-	return c.w.Error()
-}
+func (c *CSV) Close() error { return c.w.Flush() }

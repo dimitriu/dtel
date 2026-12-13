@@ -290,20 +290,63 @@ func points(res row, scope *common.InstrumentationScope, m *metrics.Metric, emit
 	return nil
 }
 
-const maxRecords = 50_000
+const (
+	maxRecords  = 50_000
+	maxMessages = 200_000
+	maxScalars  = 200_000
+)
 
-// Even an empty repeated protobuf message allocates a Go object. Walk
-// just the message boundaries first, without materializing the tree.
-type wireBudget struct{ messages, records int }
+type budget struct{ messages, records, scalars int }
 
-func (budget *wireBudget) check(b []byte, desc protoreflect.MessageDescriptor, depth int) error {
-	budget.messages++
+func (b *budget) message(record bool) error {
+	b.messages++
+	if record {
+		b.records++
+	}
+	if b.messages > maxMessages || b.records > maxRecords {
+		return errors.New("OTLP message limit exceeded")
+	}
+	return nil
+}
+
+// Histogram counts and bounds may be packed into one length-delimited
+// field. Count the values before protobuf allocates their backing slices.
+func (b *budget) repeated(kind protoreflect.Kind, data []byte) error {
+	switch {
+	case data == nil: // unpacked value
+		b.scalars++
+	case kind == protoreflect.Fixed64Kind || kind == protoreflect.Sfixed64Kind || kind == protoreflect.DoubleKind:
+		b.scalars += len(data) / 8
+	case kind == protoreflect.Fixed32Kind || kind == protoreflect.Sfixed32Kind || kind == protoreflect.FloatKind:
+		b.scalars += len(data) / 4
+	default:
+		for len(data) > 0 && b.scalars <= maxScalars {
+			_, n := protowire.ConsumeVarint(data)
+			if n < 0 {
+				return protowire.ParseError(n)
+			}
+			b.scalars++
+			data = data[n:]
+		}
+	}
+	if b.scalars > maxScalars {
+		return errors.New("OTLP repeated value limit exceeded")
+	}
+	return nil
+}
+
+// Walk message boundaries before materializing the tree.
+func (limits *budget) check(b []byte, desc protoreflect.MessageDescriptor, depth int) error {
+	if depth > 64 {
+		return errors.New("OTLP nesting limit exceeded")
+	}
+	var record bool
 	switch desc.Name() {
 	case "LogRecord", "Span", "NumberDataPoint", "HistogramDataPoint", "ExponentialHistogramDataPoint", "SummaryDataPoint":
-		budget.records++
+		record = true
 	}
-	if depth > 64 || budget.messages > 200_000 || budget.records > maxRecords {
-		return errors.New("OTLP message limit exceeded")
+	if err := limits.message(record); err != nil {
+		return err
 	}
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
@@ -311,24 +354,32 @@ func (budget *wireBudget) check(b []byte, desc protoreflect.MessageDescriptor, d
 			return protowire.ParseError(n)
 		}
 		b = b[n:]
+		field := desc.Fields().ByNumber(num)
+		var value []byte
 		if typ == protowire.BytesType {
-			value, k := protowire.ConsumeBytes(b)
+			var k int
+			value, k = protowire.ConsumeBytes(b)
 			if k < 0 {
 				return protowire.ParseError(k)
 			}
-			if field := desc.Fields().ByNumber(num); field != nil && field.Message() != nil {
-				if err := budget.check(value, field.Message(), depth+1); err != nil {
+			if field != nil && field.Message() != nil {
+				if err := limits.check(value, field.Message(), depth+1); err != nil {
 					return err
 				}
 			}
 			b = b[k:]
-			continue
+		} else {
+			n = protowire.ConsumeFieldValue(num, typ, b)
+			if n < 0 {
+				return protowire.ParseError(n)
+			}
+			b = b[n:]
 		}
-		n = protowire.ConsumeFieldValue(num, typ, b)
-		if n < 0 {
-			return protowire.ParseError(n)
+		if field != nil && field.IsPacked() {
+			if err := limits.repeated(field.Kind(), value); err != nil {
+				return err
+			}
 		}
-		b = b[n:]
 	}
 	return nil
 }
@@ -337,8 +388,8 @@ func (budget *wireBudget) check(b []byte, desc protoreflect.MessageDescriptor, d
 func batch(path string, b []byte) ([]telemetry.Record, error) {
 	opts := proto.UnmarshalOptions{RecursionLimit: 64, DiscardUnknown: true}
 	return decodeBatch(path, b, func(data []byte, m proto.Message) error {
-		var budget wireBudget
-		if err := budget.check(data, m.ProtoReflect().Descriptor(), 1); err != nil {
+		var limits budget
+		if err := limits.check(data, m.ProtoReflect().Descriptor(), 1); err != nil {
 			return err
 		}
 		return opts.Unmarshal(data, m)

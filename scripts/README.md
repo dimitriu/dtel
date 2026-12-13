@@ -10,10 +10,12 @@ SQLite can create a table from the header in a new database.
 
     sqlite3 run.db '.import --csv records.csv logs'
 
-To write Parquet, use DuckDB.
+dtel quotes empty, missing and null fields as empty strings. To preserve
+those strings in Parquet, disable quoted nulls in DuckDB.
 
     duckdb :memory: -c "COPY (
-      SELECT * FROM read_csv('records.csv', header=true, all_varchar=true)
+      SELECT * FROM read_csv('records.csv', header=true,
+        all_varchar=true, allow_quoted_nulls=false)
     ) TO 'records.parquet' (FORMAT PARQUET)"
 
 To query a temporary table in an existing PostgreSQL session, run

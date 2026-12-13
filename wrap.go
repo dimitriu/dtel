@@ -25,12 +25,18 @@ import (
 
 // The child gets a fresh destination. Signal-specific settings take
 // precedence over the generic ones in SDKs, so remove those overrides.
+// Reset dtel defaults too, so hooks cannot silently read a different run.
 func (o *options) childEnv(endpoint, dir, id string) []string {
 	var env []string
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "DTEL_PRESERVE_OTLP", "DTEL_BIN", "DTEL_HOOKS", "DTEL_HOOK_TIMEOUT", "DTEL_EXIT_CODE", "DTEL_REPORT_FILE", "DTEL_STORE", "DTEL_DEBUG", "DTEL_HELP", "DTEL_VERSION", "DTEL_SUBMIT_ENDPOINT", "DTEL_ID", "DTEL_DIR", "DTEL_ENDPOINT", "DTEL_PARENT_ID":
+		case "DTEL_PRESERVE_OTLP", "DTEL_BIN", "DTEL_HOOKS", "DTEL_HOOK_TIMEOUT", "DTEL_EXIT_CODE",
+			"DTEL_REPORT_FILE", "DTEL_STORE", "DTEL_DEBUG", "DTEL_HELP", "DTEL_VERSION",
+			"DTEL_SUBMIT_ENDPOINT", "DTEL_ID", "DTEL_DIR", "DTEL_ENDPOINT", "DTEL_PARENT_ID",
+			"DTEL_INPUT", "DTEL_RUN_ID", "DTEL_REGEXP", "DTEL_SIGNAL", "DTEL_SERVICE", "DTEL_TRACE",
+			"DTEL_FROM", "DTEL_TO", "DTEL_LIMIT", "DTEL_FOLLOW", "DTEL_IDLE_TIMEOUT", "DTEL_FORMAT",
+			"DTEL_FIELDS", "DTEL_TRACEPARENT":
 			continue
 		}
 		if suffix, ok := strings.CutPrefix(key, "OTEL_EXPORTER_OTLP_"); ok {
@@ -81,7 +87,10 @@ func (o *options) createRun() (string, *telemetry.Writer, error) {
 func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 	// Keep handling termination until the receiver, hooks and reports are finished.
 	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Notify(signals, syscall.SIGHUP)
+	}
 	defer signal.Stop(signals)
 	o.debugf("wrapping %q", o.program[0])
 	bin, err := os.Executable()
@@ -110,6 +119,13 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 		receiver.Originals = io.MultiWriter(raw, digest)
 	}
+	s := supervisor{options: o, signals: signals}
+	if err := s.watch(bin, dir); err != nil {
+		if raw != nil {
+			raw.Close()
+		}
+		return r.finish(r.seal(w, err), o.reportFile)
+	}
 	server := &http.Server{Handler: receiver, ReadHeaderTimeout: time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 32 << 10}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(ln) }()
@@ -120,15 +136,15 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 	started := time.Now()
 	var childErr error
 	var concurrent *hook
-	hookErr := o.startHook("pre-start", cmd.Env).wait(o.hookTimeout, signals)
-	if hookErr == nil {
-		childErr = waitForChild(cmd, signals, func() { concurrent = o.startHook("after-start", cmd.Env) })
+	hookErr := s.waitHook(s.startHook("pre-start", cmd.Env))
+	if hookErr == nil && s.interruption == nil {
+		childErr = s.waitForChild(cmd, func() { concurrent = s.startHook("after-start", cmd.Env) })
 	}
 	elapsed := time.Since(started)
 
 	if cmd.ProcessState != nil {
 		env := append(cmd.Env, "DTEL_EXIT_CODE="+strconv.Itoa(exitCode(childErr)))
-		hookErr = o.startHook("after-exit", env).wait(o.hookTimeout, signals)
+		hookErr = s.waitHook(s.startHook("after-exit", env))
 	}
 	// Stop admission only after the child has had a chance to flush its SDK.
 	drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -166,9 +182,9 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 		captureErr = errors.Join(captureErr, errors.New("program did not start"))
 	}
 	captureErr = r.seal(w, captureErr)
-	hookErr = errors.Join(hookErr, concurrent.wait(o.hookTimeout, signals))
+	hookErr = errors.Join(hookErr, s.waitHook(concurrent))
 	r.HookFailed = hookErr != nil
-	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr)
+	captureErr = errors.Join(r.finish(captureErr, o.reportFile), hookErr, s.close())
 	fmt.Fprintf(o.stderr, "dtel: exit=%s elapsed=%s logs=%d spans=%d metrics=%d rejected=%d\n",
 		status, elapsed.Round(time.Millisecond), r.Logs, r.Spans, r.Metrics, r.Rejected)
 	if childErr != nil {
@@ -177,51 +193,81 @@ func (o *options) wrap(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 		return childErr
 	}
-	return captureErr
+	// Signals during drain, seal or report publication belong to dtel.
+	// Finish those steps even if no concurrent hook is running.
+	if s.interruption == nil {
+		select {
+		case sig := <-signals:
+			s.interruption = interrupted(sig.(syscall.Signal))
+		default:
+		}
+	}
+	return errors.Join(captureErr, s.interruption)
 }
 
-func waitForChild(cmd *exec.Cmd, signals <-chan os.Signal, started func()) error {
-	// Keep terminal job control for interactive commands. Give CI workloads
-	// their own process group so cancellation reaches descendants too.
-	info, err := os.Stdin.Stat()
-	null, _ := os.Stat(os.DevNull)
-	group := err == nil && (info.Mode()&os.ModeCharDevice == 0 || (null != nil && os.SameFile(info, null)))
+func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
+	// Redirecting stdin does not detach a controlling terminal. Keep its
+	// foreground group so a command can still read /dev/tty.
+	tty, err := os.OpenFile("/dev/tty", os.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
+	group := err != nil
 	if group {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	} else {
+		tty.Close()
 	}
 	select {
-	case sig := <-signals:
+	case sig := <-s.signals:
 		return interrupted(sig.(syscall.Signal))
 	default:
 	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	target := cmd.Process.Pid
+	if group {
+		target = -target
+	}
+	s.track(target, true)
+	defer s.track(target, false)
 	started()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	send := func(sig syscall.Signal) {
+	select {
+	case err := <-done:
+		return err
+	case received := <-s.signals:
+		sig := received.(syscall.Signal)
 		if group {
-			_ = syscall.Kill(-cmd.Process.Pid, sig)
-		} else {
+			_ = syscall.Kill(target, sig)
+		} else if sig != syscall.SIGINT && sig != syscall.SIGQUIT {
+			// The terminal already delivers Ctrl+C and Ctrl+\ to the group.
 			_ = cmd.Process.Signal(sig)
 		}
 	}
+
+	// Give the entire group one grace period. A shell can exit well
+	// before a descendant finishes flushing its last batch.
+	deadline := time.After(5 * time.Second)
 	select {
 	case err := <-done:
-		return err
-	case received := <-signals:
-		send(received.(syscall.Signal))
-	}
-	select {
-	case err := <-done:
-		if group {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		for group && syscall.Kill(target, 0) == nil {
+			select {
+			case <-time.After(25 * time.Millisecond):
+				continue
+			case <-s.signals:
+			case <-deadline:
+			}
+			_ = syscall.Kill(target, syscall.SIGKILL)
+			break
 		}
 		return err
-	case <-signals:
-	case <-time.After(5 * time.Second):
+	case <-s.signals:
+	case <-deadline:
 	}
-	send(syscall.SIGKILL)
+	if group {
+		_ = syscall.Kill(target, syscall.SIGKILL)
+	} else {
+		_ = cmd.Process.Kill()
+	}
 	return <-done
 }

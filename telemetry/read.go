@@ -36,7 +36,7 @@ func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yie
 	}
 	positions := make(map[string]cursor)
 	last := time.Now()
-	var previous int64
+	var previous, activity int64
 	for {
 		// Check before scanning so the last pass includes every frame
 		// flushed by Abort, even if the writer stops during this pass.
@@ -51,15 +51,28 @@ func FollowDir(ctx context.Context, dir string, q Query, idle time.Duration, yie
 		if q.Limit < 0 {
 			return nil
 		}
-		var size int64
-		for _, pos := range positions {
-			size += pos.offset
+		var selected, other int64
+		for _, signal := range signals {
+			if q.includes(signal) {
+				selected += positions[signal].index / entrySize
+			} else if idle > 0 {
+				// Activity keeps followers alive even when they skip the data.
+				info, err := os.Stat(filepath.Join(dir, signal+"s.idx"))
+				if err == nil {
+					other += info.Size() / entrySize
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
 		}
-		if size != previous {
+		if selected != previous {
 			if err := progress(); err != nil {
 				return err
 			}
-			previous = size
+			previous = selected
+		}
+		if selected+other != activity {
+			activity = selected + other
 			last = time.Now()
 		}
 		if markerErr == nil {

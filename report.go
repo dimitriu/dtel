@@ -95,7 +95,10 @@ func reports(paths []string, out io.Writer) error {
 	for _, dir := range paths {
 		b, err := os.ReadFile(filepath.Join(dir, "report.json"))
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%s: final report is unavailable; use compact for published records", dir)
+			if _, err := os.Stat(dir); err != nil {
+				return err
+			}
+			return fmt.Errorf("%s: final report is unavailable, use compact for published records", dir)
 		}
 		if err != nil {
 			return err

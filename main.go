@@ -19,6 +19,10 @@ import (
 var version = "dev"
 
 func main() {
+	if os.Args[0] == watcherName {
+		watchParent()
+		return
+	}
 	// Keep diagnostic writes to a closed pipe from terminating the wrapper.
 	// Notify leaves the default SIGPIPE disposition intact for exec.
 	pipes := make(chan os.Signal, 1)
@@ -105,8 +109,11 @@ func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.W
 		return o.scan(ctx, paths, in, consume)
 	}
 	if o.command == "write" {
-		if paths[0] != "-" {
-			if _, err := os.Stat(paths[0]); err != nil {
+		for _, path := range paths {
+			if path == "-" {
+				continue
+			}
+			if _, err := os.Stat(path); err != nil {
 				return err
 			}
 		}

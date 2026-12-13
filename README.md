@@ -38,8 +38,10 @@ records the test exit code and capture status separately.
     dtel -f "$run" 'ERROR'
     dtel compact "$run"
 
-dtel preserves a failing test command's exit status. If the tests pass
-but capture, a hook or report publication fails, dtel returns 2.
+dtel preserves a failing command's exit status. Otherwise, a signal
+that interrupts dtel's own work returns 128 plus the signal number
+(143 for SIGTERM). A capture, hook or report error returns 2.
+
 A search with no matches returns 0. Reading an incomplete run can
 yield partial results and return 2. Check the pipeline status in CI.
 
@@ -67,13 +69,25 @@ stays on stdout and stderr. If the capture is empty, check that the SDK
 uses the local endpoint and flushes before the process exits.
 
 A rejected export leaves the capture incomplete, even if a retry succeeds.
-Each request can contain up to 4 MiB before and after decompression,
-50,000 records and 16 MiB of normalized rows. Binary requests also have
-a limit of 200,000 protobuf messages, including nested values.
+This includes a POST to the wrong path or a wrong method on a signal
+path. An empty GET to / for a health check leaves the capture alone.
 
-When you stop a CI job, dtel forwards the signal to the workload's process
-group and allows five seconds for shutdown. A second signal forces a stop.
-Interactive commands keep terminal control and receive signals directly.
+Each request must fit all limits. The body can be up to 4 MiB before
+and after decompression. dtel accepts up to 50,000 records, 200,000
+messages including nested objects, 200,000 repeated scalar values and
+64 levels of nesting. Normalized rows can use up to 8 MiB each and
+16 MiB in total. The same limits apply to OTLP JSON imports.
+
+Without a controlling terminal, dtel forwards INT, TERM, HUP and QUIT
+to the command's process group. The group has five seconds to finish,
+even if the main command exits sooner. A second signal forces a stop.
+dtel honors an inherited ignored HUP. With a terminal, the command stays
+in the same group and receives Ctrl+C and Ctrl+\ directly, even with
+redirected stdin. dtel forwards TERM and HUP to the command.
+
+Each capture starts one short-lived copy of dtel to watch the wrapper.
+If the wrapper is killed, the watcher stops the active command and hooks
+and marks an unsealed run incomplete. A forced kill can leave no report.
 
 
 Search and export
@@ -109,9 +123,10 @@ Follow a run
 ------------
 
 Use the directory printed at startup to follow records as dtel writes
-them. Both commands finish when the run closes. Outside a wrapped run,
-five minutes without a new frame ends the command with status 2.
-Use --idle-timeout 0 to wait through longer pauses.
+them. Both commands finish when the run closes. A frame from any signal
+resets the idle timer, even with --signal. The default timeout is five
+minutes outside a wrapped run and disabled inside one. A timeout returns
+2. Use --idle-timeout 0 to wait through longer pauses.
 
     dtel slice --follow "$run"
     dtel compact --follow "$run"
@@ -127,15 +142,18 @@ Enable hooks only for a project you trust.
     chmod +x .dtel/after-start
     dtel --hooks .dtel -- ./integration.sh
 
-dtel waits for pre-start before launching the tests. It runs after-start
-alongside them, then calls after-exit with DTEL_EXIT_CODE before closing
-the receiver. Once the capture closes, dtel waits for after-start to
-finish. Each hook wait defaults to five seconds. The HTTP receiver
-has a separate five-second shutdown window. Use dtel report after
-dtel exits to read the final counts.
+If pre-start fails, times out or is interrupted, dtel skips the command
+and records a null exit_code. Otherwise, after-start runs alongside the
+command. When the command exits, dtel runs after-exit with DTEL_EXIT_CODE,
+drains the receiver and closes the capture. It then waits for after-start
+to finish. Each hook wait defaults to five seconds. The receiver has its
+own five-second shutdown window. Use dtel report after dtel exits.
 
-The child and hooks receive DTEL_BIN, DTEL_DIR, DTEL_ID and the local
-DTEL_ENDPOINT. Nested runs also receive DTEL_PARENT_ID.
+The command and hooks receive DTEL_BIN, DTEL_DIR, DTEL_ID, DTEL_DEBUG
+and the local DTEL_ENDPOINT. dtel passes a configured DTEL_STORE as an
+absolute path. Nested runs also receive DTEL_PARENT_ID. dtel clears
+inherited input, filter and command options, including DTEL_SUBMIT_ENDPOINT,
+so a hook starts with the current run's settings.
 
 Inside a test script, mark a step and pass its trace context to a request.
 Each marker gets a separate JSON file under "$DTEL_DIR/markers". Read
@@ -160,6 +178,7 @@ your CI secrets if required. Only submit sends the saved requests.
     dtel submit --endpoint "$CLICKSTACK_ENDPOINT" "$run"
 
 Submission stops on the first failure. Repeating it can duplicate records.
+CSV represents missing, null and empty values as quoted empty strings.
 For SQLite, PostgreSQL and Parquet examples, see [Export recipes](scripts/README.md).
 
 
@@ -221,9 +240,9 @@ version are command-line only. Run dtel --help for the complete list.
 Build and install
 -----------------
 
-With Go 1.26 or later, install a published version directly.
+With Go 1.26 or later, install the latest published version directly.
 
-    CGO_ENABLED=0 go install github.com/dimitriu/dtel@v0.1.0
+    CGO_ENABLED=0 go install github.com/dimitriu/dtel@latest
 
 To run from a checkout, build the whole package from the repository root.
 

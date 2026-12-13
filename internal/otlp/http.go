@@ -41,9 +41,14 @@ func (r *Receiver) Finish() (int, int64, error) {
 
 func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/x-protobuf")
+	media, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	path := req.URL.Path
+	signal := path == "/v1/logs" || path == "/v1/traces" || path == "/v1/metrics"
+	// Health checks on unrelated paths are not export attempts.
+	probe := (req.Method == "GET" || req.Method == "HEAD" || req.Method == "OPTIONS") &&
+		!signal && media != "application/x-protobuf" && req.ContentLength == 0
 	reject := func(status, code int, msg string) {
-		// Unrelated HTTP probes did not submit telemetry.
-		if status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
+		if !probe {
 			r.mu.Lock()
 			r.rejected++
 			r.mu.Unlock()
@@ -58,13 +63,10 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		reject(405, 3, "POST required")
 		return
 	}
-	switch req.URL.Path {
-	case "/v1/logs", "/v1/traces", "/v1/metrics":
-	default:
+	if !signal {
 		reject(404, 5, "unknown signal")
 		return
 	}
-	media, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
 	if media != "application/x-protobuf" {
 		reject(415, 3, "expected application/x-protobuf")
 		return

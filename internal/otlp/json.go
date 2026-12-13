@@ -23,11 +23,13 @@ func ReadJSON(r io.Reader) ([]telemetry.Record, error) {
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
-	var packet map[string]any
-	if err := d.Decode(&packet); err != nil {
+	var limits budget
+	root, err := limits.readJSON(d, "", 1)
+	if err != nil {
 		return nil, err
 	}
-	if d.Decode(new(any)) != io.EOF {
+	packet, _ := root.(map[string]any)
+	if _, err := d.Token(); err != io.EOF {
 		return nil, errors.New("expected one OTLP request per input")
 	}
 	var path string
@@ -44,9 +46,6 @@ func ReadJSON(r io.Reader) ([]telemetry.Record, error) {
 	if path == "" {
 		return nil, errors.New("expected resourceLogs, resourceSpans or resourceMetrics")
 	}
-	if err := normalizeIDs(packet, 0); err != nil {
-		return nil, err
-	}
 	b, err = json.Marshal(packet)
 	if err != nil {
 		return nil, err
@@ -55,42 +54,70 @@ func ReadJSON(r io.Reader) ([]telemetry.Record, error) {
 	return decodeBatch(path, b, opts.Unmarshal)
 }
 
-// OTLP uses hex IDs. Marshal the decoded bytes as base64 for protojson.
-// Attributes use key/value pairs, so a user attribute named traceId is untouched.
-func normalizeIDs(value any, depth int) error {
+// Enforce the budget while reading, before building large arrays. OTLP
+// IDs are hex strings. Marshal decoded bytes as base64 for protojson.
+func (b *budget) readJSON(d *json.Decoder, field string, depth int) (any, error) {
 	if depth > 64 {
-		return errors.New("OTLP JSON nesting exceeds 64 levels")
+		return nil, errors.New("OTLP JSON nesting limit exceeded")
 	}
-	switch v := value.(type) {
-	case []any:
-		for _, x := range v {
-			if err := normalizeIDs(x, depth+1); err != nil {
-				return err
-			}
-		}
-	case map[string]any:
-		for k, x := range v {
-			switch k {
-			case "traceId", "spanId", "parentSpanId", "trace_id", "span_id", "parent_span_id":
-				if x == nil || x == "" {
-					continue
-				}
-				size := 8
-				if k == "traceId" || k == "trace_id" {
-					size = 16
-				}
-				s, _ := x.(string)
-				id, err := hex.DecodeString(s)
-				if err != nil || len(id) != size {
-					return fmt.Errorf("invalid OTLP %s", k)
-				}
-				v[k] = id
-			default:
-				if err := normalizeIDs(x, depth+1); err != nil {
-					return err
-				}
-			}
-		}
+	token, err := d.Token()
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	switch token {
+	case json.Delim('{'):
+		record := field == "logRecords" || field == "log_records" || field == "spans" || field == "dataPoints" || field == "data_points"
+		if err := b.message(record); err != nil {
+			return nil, err
+		}
+		obj := make(map[string]any)
+		for d.More() {
+			key, err := d.Token()
+			if err != nil {
+				return nil, err
+			}
+			name := key.(string)
+			v, err := b.readJSON(d, name, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[name] = v
+		}
+		_, err = d.Token()
+		return obj, err
+	case json.Delim('['):
+		list := []any{}
+		for d.More() {
+			v, err := b.readJSON(d, field, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if _, object := v.(map[string]any); !object {
+				b.scalars++
+				if b.scalars > maxScalars {
+					return nil, errors.New("OTLP repeated value limit exceeded")
+				}
+			}
+			list = append(list, v)
+		}
+		_, err = d.Token()
+		return list, err
+	}
+	switch field {
+	case "traceId", "spanId", "parentSpanId", "trace_id", "span_id", "parent_span_id":
+		if token == nil || token == "" {
+			return token, nil
+		}
+		size := 8
+		if field == "traceId" || field == "trace_id" {
+			size = 16
+		}
+		s, _ := token.(string)
+		id, err := hex.DecodeString(s)
+		if err != nil || len(id) != size {
+			return nil, fmt.Errorf("invalid OTLP %s", field)
+		}
+		return id, nil
+	}
+	return token, nil
 }
