@@ -1,12 +1,18 @@
 name: Validate v0.1.2
-run-name: Validate v0.1.2 on seven targets
+run-name: ${{ inputs.openbsd_signals && 'Probe v0.1.2 on OpenBSD' || 'Validate v0.1.2 on seven targets' }}
 on:
   workflow_dispatch:
+    inputs:
+      openbsd_signals:
+        description: Compare signal inheritance on OpenBSD only
+        type: boolean
+        default: false
 permissions:
   contents: read
 
 jobs:
   validate:
+    if: ${{ !inputs.openbsd_signals }}
     name: ${{ matrix.os }}/${{ matrix.arch }}
     timeout-minutes: 25
     strategy:
@@ -18,7 +24,7 @@ jobs:
           - {os: darwin, arch: amd64, runner: macos-15-intel}
           - {os: darwin, arch: arm64, runner: macos-latest}
           - {os: freebsd, arch: amd64, runner: ubuntu-24.04, bsd: '15.1'}
-          - {os: openbsd, arch: amd64, runner: ubuntu-24.04, bsd: '7.9'}
+          - &openbsd {os: openbsd, arch: amd64, runner: ubuntu-24.04, bsd: '7.9'}
           - {os: netbsd, arch: amd64, runner: ubuntu-24.04, bsd: '11.0'}
     runs-on: ${{ matrix.runner }}
     steps:
@@ -29,7 +35,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
-      - name: Verify the published archive
+      - &archive
+        name: Verify the published archive
         id: archive
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,7 +50,8 @@ jobs:
           shasum -a 256 -c selected.sha256
           tar -xzf "$ARCHIVE" -C "$GITHUB_WORKSPACE/package"
           go version -m "$GITHUB_WORKSPACE/package/dtel"
-      - name: Boot the BSD guest
+      - &guest
+        name: Boot the BSD guest
         id: guest
         if: matrix.bsd
         uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
@@ -101,6 +109,7 @@ jobs:
           go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -X main.version=v0.1.2" -o "$RUNNER_TEMP/rebuilt" .
           cmp "$RUNNER_TEMP/rebuilt" package/dtel
   integrations:
+    if: ${{ !inputs.openbsd_signals }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
@@ -131,3 +140,39 @@ jobs:
           DTEL_TEST_EXPORTS: '1'
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         run: go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' .
+  signals:
+    name: OpenBSD signal inheritance
+    if: inputs.openbsd_signals
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - *openbsd
+    steps:
+      - *archive
+      - *guest
+      - name: Compare each launcher with and without the published wrapper
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          set -eu
+          uname -smr
+          test -x /bin/kill
+          command -v bash
+          test "$(package/dtel --version)" = "dtel v0.1.2"
+          export DTEL_STORE="$(mktemp -d)"
+          for launcher in /bin/sh bash; do
+            for sig in HUP INT; do
+              # After exec, kill has the launcher's PID. An ignored signal leaves it alive.
+              control=0
+              "$launcher" -c 'trap "" HUP INT; exec /bin/kill -s "$1" "$$"' sh "$sig" || control=$?
+              wrapped=0
+              "$launcher" -c 'trap "" HUP INT; exec "$@"' sh "$PWD/package/dtel" -- /bin/sh -c '
+                kill -s "$1" "$PPID"
+                sleep 1
+              ' sh "$sig" </dev/null || wrapped=$?
+              echo "launcher=$launcher signal=$sig control=$control dtel=$wrapped"
+              test "$control" -eq "$wrapped" || mismatch=1
+            done
+          done
+          exit "${mismatch:-0}"
