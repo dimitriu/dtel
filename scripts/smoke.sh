@@ -10,8 +10,24 @@ dtel() {
 dtel --version
 dtel --report-file "$work/job.json" -- true
 grep -q '"capture":"complete"' "$work/job.json"
-dtel report | grep -q '"exit_code":0'
+dtel report > "$work/result"
+grep -q '"exit_code":0' "$work/result"
 echo '{"v":1,"ts":"1","signal":"log","service":"test","body":"ERROR","res":{},"attr":{}}' | dtel write
-dtel --service test ERROR | grep -q ERROR
-dtel --signal log csv --fields service,body | grep -q '^test,ERROR$'
-dtel compact | grep -q '"logs":1'
+dtel --service test ERROR > "$work/result"
+grep -q ERROR "$work/result"
+dtel --signal log csv --fields service,body > "$work/result"
+grep -q '^test,ERROR$' "$work/result"
+dtel stats > "$work/result"
+grep -q '"logs":1' "$work/result"
+
+# One protobuf log with observed_time_unix_nano = 42.
+if command -v curl >/dev/null 2>&1; then
+  printf '\012\015\022\013\022\011\131\052\000\000\000\000\000\000\000' > "$work/log.pb"
+  dtel --report-file "$work/export.json" -- sh -ec '
+    curl -qfsS --max-time 5 -H "Content-Type: application/x-protobuf" \
+      --data-binary "@$1" "$DTEL_ENDPOINT/v1/logs"
+  ' sh "$work/log.pb"
+  grep -q '"logs":1' "$work/export.json"
+  dtel --signal log '"ts":"42"' > "$work/result"
+  grep -q '"ts_source":"observed"' "$work/result"
+fi

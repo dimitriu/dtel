@@ -47,7 +47,7 @@ func (s *summary) add(r telemetry.Record) error {
 	return nil
 }
 
-func (o *options) compact(ctx context.Context, paths []string, in io.Reader, out io.Writer) error {
+func stats(ctx context.Context, o *options, paths []string, in io.Reader, out io.Writer) error {
 	s := summary{State: "running"}
 	enc := json.NewEncoder(out)
 	var err error
@@ -60,5 +60,5 @@ func (o *options) compact(ctx context.Context, paths []string, in io.Reader, out
 	if err != nil {
 		s.State = "incomplete"
 	}
-	return errors.Join(err, enc.Encode(s))
+	return errors.Join(outputError(err), outputError(enc.Encode(s)))
 }

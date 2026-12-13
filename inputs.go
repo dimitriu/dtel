@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -17,29 +18,35 @@ import (
 
 const defaultStore = "/tmp"
 
-func (o *options) sources() ([]string, error) {
+func (o *options) sources(ctx context.Context) ([]string, error) {
 	switch {
 	case len(o.inputs) > 0:
 		return o.inputs, nil
 	case o.command == "write":
 		return []string{"-"}, nil
 	case o.explicitStore || o.command == "match":
-		return archives(o.store, o.command == "report")
+		return archives(ctx, o.store, o.command == "report")
 	case os.Getenv("DTEL_DIR") != "":
 		return []string{os.Getenv("DTEL_DIR")}, nil
 	case o.store != "" || o.command == "report":
-		return archives(o.store, o.command == "report")
+		return archives(ctx, o.store, o.command == "report")
 	default:
 		return []string{"-"}, nil
 	}
 }
 
+func validRunID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
 // ReadDir returns lexical order. The temporary directory may be shared
 // with other users. Only consider our own generated run directories there.
-func archives(store string, reportsOnly bool) ([]string, error) {
-	if store == "" {
-		store = defaultStore
-	}
+func archives(ctx context.Context, store string, reportsOnly bool) ([]string, error) {
+	store = cmp.Or(store, defaultStore)
 	temporary := filepath.Clean(store) == defaultStore
 	entries, err := os.ReadDir(store)
 	if err != nil {
@@ -47,6 +54,9 @@ func archives(store string, reportsOnly bool) ([]string, error) {
 	}
 	var paths []string
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		name := entry.Name()
 		path := filepath.Join(store, name)
 		if !entry.IsDir() {
@@ -56,10 +66,7 @@ func archives(store string, reportsOnly bool) ([]string, error) {
 			continue
 		}
 		if temporary {
-			if len(name) != 32 {
-				continue
-			}
-			if _, err := hex.DecodeString(name); err != nil {
+			if !validRunID(name) {
 				continue
 			}
 			info, err := entry.Info()
@@ -75,22 +82,24 @@ func archives(store string, reportsOnly bool) ([]string, error) {
 		}
 		// Avoid descending into unrelated directories, or scanning both
 		// the archive and its signal files.
-		files := []string{"manifest.json", "logs.idx", "spans.idx", "metrics.idx"}
+		var found bool
 		if reportsOnly {
-			files = []string{"report.json"}
-		}
-		for _, file := range files {
-			info, err := os.Lstat(filepath.Join(path, file))
+			info, err := os.Lstat(filepath.Join(path, "report.json"))
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			if err != nil {
 				return nil, err
 			}
-			if info.Mode().IsRegular() {
-				paths = append(paths, path)
-				break
+			found = info.Mode().IsRegular()
+		} else {
+			found, err = telemetry.IsRun(path)
+			if err != nil {
+				return nil, err
 			}
+		}
+		if found {
+			paths = append(paths, path)
 		}
 	}
 	return paths, nil
@@ -98,6 +107,7 @@ func archives(store string, reportsOnly bool) ([]string, error) {
 
 // Each stream has its own decoder. A limit applies once, across all inputs.
 func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield func(telemetry.Record) error) error {
+	o.debugf("selected %d input(s)", len(paths))
 	q := o.query
 	var incomplete error
 	for _, path := range paths {
@@ -114,7 +124,7 @@ func (o *options) scan(ctx context.Context, paths []string, in io.Reader, yield 
 		if err != nil {
 			err = fmt.Errorf("%s: %w", path, err)
 			if !errors.Is(err, telemetry.ErrIncomplete) {
-				return err
+				return errors.Join(incomplete, err)
 			}
 			// An unsealed run should not hide matches from subsequent archives.
 			incomplete = errors.Join(incomplete, err)
@@ -146,7 +156,27 @@ func (o *options) scanPath(ctx context.Context, path string, in io.Reader, q tel
 			}
 			return telemetry.ScanDir(ctx, path, q, yield)
 		}
+		if !info.Mode().IsRegular() {
+			stop := context.AfterFunc(ctx, func() { f.Close() })
+			defer stop()
+		}
 		in = f
+	}
+	// Inherited stdin can be a blocking descriptor. Closing a Go file
+	// alone cannot wake a read on every Unix pipe or terminal. Keep the
+	// blocking read away from the goroutine that owns the archive.
+	if in == os.Stdin {
+		if info, err := os.Stdin.Stat(); err == nil && !info.Mode().IsRegular() {
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			stop := context.AfterFunc(ctx, func() { writer.CloseWithError(context.Cause(ctx)) })
+			defer stop()
+			go func() {
+				_, err := io.Copy(writer, os.Stdin)
+				writer.CloseWithError(err)
+			}()
+			in = reader
+		}
 	}
 	if o.format != "otlp-json" {
 		return telemetry.Scan(ctx, in, q, yield)

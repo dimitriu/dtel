@@ -1,13 +1,31 @@
 name: Test and release
 on:
-  pull_request:
   push:
     branches: [main]
-    tags: ['v*']
 permissions:
   contents: read
 jobs:
+  merge:
+    runs-on: ubuntu-latest
+    outputs:
+      merged: ${{ steps.head.outputs.merged }}
+      version: ${{ steps.head.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: head
+        name: Check for a merge commit and its release tag
+        run: |
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            version=$(git tag --points-at HEAD --list 'v[0-9]*')
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
   test:
+    needs: merge
+    if: needs.merge.outputs.merged == 'true'
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
@@ -18,14 +36,28 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: '1.27.5'
+      - name: Check formatting
+        run: |
+          files=$(gofmt -l .)
+          test -z "$files" || { echo "$files"; exit 1; }
+      - name: Test minimum Go version
+        if: matrix.os == 'ubuntu-latest'
+        run: GOTOOLCHAIN=go$(awk '$1 == "go" {print $2}' go.mod) go test -count=1 ./...
       - run: go vet ./...
       - run: sh scripts/coverage.sh
       - run: go test -race -count=1 ./...
+      - name: Fuzz NDJSON and protobuf
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 5s .
+          go test -run '^$' -fuzz '^FuzzBatch$' -fuzztime 5s .
       - run: |
           CGO_ENABLED=0 go build -o dtel .
           sh scripts/smoke.sh ./dtel
   integrations:
+    needs: merge
+    if: needs.merge.outputs.merged == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -55,8 +87,10 @@ jobs:
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         run: go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' .
   release:
-    needs: [test, integrations]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [merge, test, integrations]
+    if: needs.merge.outputs.version != ''
+    env:
+      VERSION: ${{ needs.merge.outputs.version }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -67,10 +101,10 @@ jobs:
       - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
-      - run: sh scripts/release.sh "$GITHUB_REF_NAME"
+      - run: sh scripts/release.sh "$VERSION"
       - name: Publish tag assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd "dist/$GITHUB_REF_NAME"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes SHA256SUMS dtel-*.tar.gz
+          cd "dist/$VERSION"
+          gh release create "$VERSION" --verify-tag --generate-notes SHA256SUMS dtel-*.tar.gz

@@ -1,3 +1,4 @@
+// Command dtel captures and filters OpenTelemetry data for a single execution.
 package main
 
 import (
@@ -28,8 +29,7 @@ func main() {
 	pipes := make(chan os.Signal, 1)
 	signal.Notify(pipes, syscall.SIGPIPE)
 	defer signal.Stop(pipes)
-	o := options{stderr: os.Stderr}
-	err := o.run(context.Background(), os.Args[1:], os.Stdin, os.Stdout)
+	err := run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	if err == nil {
 		return
 	}
@@ -56,8 +56,9 @@ func exitCode(err error) int {
 	return 2
 }
 
-func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
-	if err := o.parse(args); err != nil {
+func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
+	o := &options{stderr: stderr}
+	if err := parse(args, o); err != nil {
 		return err
 	}
 	if o.showVersion {
@@ -77,78 +78,110 @@ func (o *options) run(ctx context.Context, args []string, in io.Reader, out io.W
 			return err
 		}
 	}
-	if len(o.program) > 0 {
-		return o.wrap(ctx, in, out)
-	}
 	if o.command == "mark" {
-		return o.mark(out)
+		return mark(o, out)
 	}
-	paths, err := o.sources()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGTERM, syscall.SIGQUIT)
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			signal.Notify(signals, sig)
+		}
+	}
+	defer signal.Stop(signals)
+	if len(o.program) > 0 {
+		return wrap(ctx, o, in, out, signals)
+	}
+
+	// Standalone commands own no subprocesses. Cancel their work and
+	// let the writer or follower publish its final state before exiting.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case sig := <-signals:
+			cancel(interrupted(sig.(syscall.Signal)))
+			signal.Stop(signals)
+		case <-ctx.Done():
+		}
+	}()
+	err := execute(ctx, o, in, out)
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return err
+}
+
+func execute(ctx context.Context, o *options, in io.Reader, out io.Writer) error {
+	paths, err := o.sources(ctx)
 	if err != nil {
 		return err
 	}
-
 	if o.follow && (len(paths) != 1 || paths[0] == "-") {
 		return errors.New("--follow requires one run directory")
 	}
-	if o.command == "compact" {
-		return outputError(o.compact(ctx, paths, in, out))
-	}
-	if o.command == "submit" {
+	switch o.command {
+	case "stats":
+		return stats(ctx, o, paths, in, out)
+	case "submit":
 		return submit(ctx, paths[0], o.endpoint)
-	}
-	if o.command == "report" {
-		return outputError(reports(paths, out))
-	}
-	o.debugf("selected %d input(s)", len(paths))
-	var flush func() error
-	scan := func(consume func(telemetry.Record) error) error {
-		if o.follow {
-			return telemetry.FollowDir(ctx, paths[0], o.query, o.idle, consume, flush)
-		}
-		return o.scan(ctx, paths, in, consume)
-	}
-	if o.command == "write" {
-		for _, path := range paths {
-			if path == "-" {
-				continue
-			}
-			if _, err := os.Stat(path); err != nil {
-				return err
-			}
-		}
-		dir, w, err := o.createRun()
-		if err != nil {
-			return err
-		}
-		r := newReport(dir)
-		err = r.seal(w, scan(w.Append))
-		return r.finish(err, o.reportFile)
-	}
-	if o.command == "csv" {
+	case "report":
+		return outputError(reports(ctx, paths, out))
+	case "write":
+		return write(ctx, o, paths, in)
+	case "csv":
 		sink := telemetry.NewCSV(out, strings.Split(o.fields, ","))
-		err = scan(sink.Append)
-		flush = sink.Close
-	} else {
+		err = o.scan(ctx, paths, in, sink.Append)
+		return errors.Join(outputError(err), outputError(sink.Close()))
+	default:
 		b := bufio.NewWriter(out)
-		flush = b.Flush
-		err = scan(func(r telemetry.Record) error {
+		appendRow := func(r telemetry.Record) error {
 			if _, err := b.Write(r.Raw); err != nil {
 				return err
 			}
 			return b.WriteByte('\n')
-		})
+		}
+		if o.follow {
+			err = telemetry.FollowDir(ctx, paths[0], o.query, o.idle, appendRow, b.Flush)
+		} else {
+			err = o.scan(ctx, paths, in, appendRow)
+		}
+		return errors.Join(outputError(err), outputError(b.Flush()))
 	}
-	if flushErr := flush(); err == nil {
-		err = flushErr
-	}
-	return outputError(err)
 }
 
-// A downstream reader such as head may finish before the producer.
+func write(ctx context.Context, o *options, paths []string, in io.Reader) error {
+	for _, path := range paths {
+		if path != "-" {
+			if _, err := os.Stat(path); err != nil {
+				return err
+			}
+		}
+	}
+	dir, w, err := o.createRun()
+	if err != nil {
+		return err
+	}
+	r := newReport(dir)
+	err = o.scan(ctx, paths, in, w.Append)
+	return r.finish(r.seal(w, err), o.reportFile)
+}
+
+// Ignore a downstream reader closing early, but keep independent errors
+// such as a damaged frame or a failed scan.
 func outputError(err error) error {
-	if errors.Is(err, syscall.EPIPE) {
-		return nil
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if e == syscall.EPIPE {
+			return nil
+		}
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, cause := range joined.Unwrap() {
+				if outputError(cause) != nil {
+					return err
+				}
+			}
+			return nil
+		}
 	}
 	return err
 }

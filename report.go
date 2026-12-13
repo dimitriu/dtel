@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +40,7 @@ func newReport(dir string) report {
 func checkReportPath(path string) error {
 	if _, err := os.Lstat(path); err == nil {
 		return fmt.Errorf("report file %s already exists", path)
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".dtel-check-*")
@@ -70,13 +71,10 @@ func (r *report) seal(w *telemetry.Writer, captureErr error) error {
 		captureErr = errors.Join(captureErr, w.Abort())
 	}
 	r.Logs, r.Spans, r.Metrics = w.Published("log"), w.Published("span"), w.Published("metric")
-	if captureErr != nil {
-		captureErr = errors.Join(captureErr, publish(filepath.Join(r.Directory, "incomplete"), true))
-	}
 	return captureErr
 }
 
-func (r report) finish(captureErr error, copyPath string) error {
+func (r *report) finish(captureErr error, copyPath string) error {
 	r.Finished = time.Now().UTC()
 	r.Duration = r.Finished.Sub(r.Started).Milliseconds()
 	r.Capture = "complete"
@@ -90,32 +88,35 @@ func (r report) finish(captureErr error, copyPath string) error {
 	return errors.Join(captureErr, err)
 }
 
-func reports(paths []string, out io.Writer) error {
+func reports(ctx context.Context, paths []string, out io.Writer) error {
 	var incomplete error
 	for _, dir := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		b, err := os.ReadFile(filepath.Join(dir, "report.json"))
 		if errors.Is(err, os.ErrNotExist) {
 			if _, err := os.Stat(dir); err != nil {
 				return err
 			}
-			return fmt.Errorf("%s: final report is unavailable, use compact for published records", dir)
+			return fmt.Errorf("%s: final report is unavailable, use stats for published records", dir)
 		}
 		if err != nil {
 			return err
 		}
 		var r report
 		if err = json.Unmarshal(b, &r); err != nil {
-			return err
+			return fmt.Errorf("report in %s: %w", dir, err)
 		}
 		if r.Version != 1 || r.ID == "" {
 			return fmt.Errorf("invalid report in %s", dir)
 		}
-		if _, err = os.Stat(filepath.Join(dir, "manifest.json")); err != nil || r.Capture != "complete" {
+		if telemetry.CheckSeal(dir) != nil || r.Capture != "complete" {
 			r.Capture = "incomplete"
 			incomplete = telemetry.ErrIncomplete
 		}
 		if err = json.NewEncoder(out).Encode(r); err != nil {
-			return err
+			return errors.Join(incomplete, err)
 		}
 	}
 	return incomplete

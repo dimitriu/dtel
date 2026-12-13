@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/dimitriu/dtel/telemetry"
+
 	"github.com/dimitriu/dtel/internal/otlp"
 )
 
@@ -20,12 +22,12 @@ func submit(ctx context.Context, dir, endpoint string) error {
 	}
 	var r report
 	if err = json.Unmarshal(b, &r); err != nil {
-		return err
+		return fmt.Errorf("report in %s: %w", dir, err)
 	}
 	if r.Capture != "complete" || r.OTLPDigest == "" {
 		return errors.New("submit requires a complete capture with --preserve-otlp")
 	}
-	if _, err = os.Stat(filepath.Join(dir, "manifest.json")); err != nil {
+	if err = telemetry.CheckSeal(dir); err != nil {
 		return err
 	}
 	f, err := os.Open(filepath.Join(dir, "requests.otlp"))
@@ -33,6 +35,8 @@ func submit(ctx context.Context, dir, endpoint string) error {
 		return err
 	}
 	defer f.Close()
+	stop := context.AfterFunc(ctx, func() { f.Close() })
+	defer stop()
 	h := sha256.New()
 	if _, err = io.Copy(h, f); err != nil {
 		return err

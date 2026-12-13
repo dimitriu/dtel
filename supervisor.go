@@ -3,14 +3,20 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
+
+	"github.com/dimitriu/dtel/telemetry"
 )
 
 type supervisor struct {
-	*options
-	signals      chan os.Signal
+	hooks        string
+	hookTimeout  time.Duration
+	stderr       io.Writer
+	signals      <-chan os.Signal
 	interruption error
 	watcher      *exec.Cmd
 	pipe         *os.File
@@ -73,12 +79,112 @@ func watchParent() {
 			delete(active, target)
 		}
 	}
-	if _, err := os.Stat("manifest.json"); os.IsNotExist(err) {
-		_ = publish("incomplete", true)
-	}
+	_ = telemetry.MarkIncomplete(".")
 	for target := range active {
 		if target < -1 || target > 1 {
 			_ = syscall.Kill(target, syscall.SIGKILL)
 		}
 	}
+}
+
+// A signal received during drain, seal or report publication belongs to
+// dtel. Leave a second signal queued so it can force a pending hook to stop.
+func (s *supervisor) recordPendingSignal() {
+	if s.interruption != nil {
+		return
+	}
+	select {
+	case sig := <-s.signals:
+		s.interruption = interrupted(sig.(syscall.Signal))
+	default:
+	}
+}
+
+const shutdownGrace = 5 * time.Second
+
+func (s *supervisor) waitForChild(cmd *exec.Cmd, started func()) error {
+	// Redirecting stdin does not detach a controlling terminal. Keep its
+	// foreground group so a command can still read /dev/tty.
+	tty, err := os.OpenFile("/dev/tty", os.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
+	group := err != nil
+	if group {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	} else {
+		tty.Close()
+	}
+	select {
+	case sig := <-s.signals:
+		return interrupted(sig.(syscall.Signal))
+	default:
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	target := cmd.Process.Pid
+	if group {
+		target = -target
+	}
+	s.track(target, true)
+	defer s.track(target, false)
+	started()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case received := <-s.signals:
+		sig := received.(syscall.Signal)
+		s.interruption = interrupted(sig)
+		if !group {
+			return s.stopTerminalChild(cmd.Process, done, sig)
+		}
+		_ = syscall.Kill(target, sig)
+	}
+
+	// Give the entire group one grace period. A shell can exit well
+	// before a descendant finishes flushing its last batch.
+	deadline := time.After(shutdownGrace)
+	select {
+	case err := <-done:
+		for syscall.Kill(target, 0) == nil {
+			select {
+			case <-time.After(25 * time.Millisecond):
+				continue
+			case <-s.signals:
+			case <-deadline:
+			}
+			_ = syscall.Kill(target, syscall.SIGKILL)
+			break
+		}
+		return err
+	case <-s.signals:
+	case <-deadline:
+	}
+	_ = syscall.Kill(target, syscall.SIGKILL)
+	return <-done
+}
+
+// The terminal normally delivered INT or QUIT to both processes. Go does
+// not tell us whether only dtel was signaled. Allow a full cleanup window
+// before forwarding to a surviving child. Never signal the shared group.
+func (s *supervisor) stopTerminalChild(child *os.Process, done <-chan error, sig syscall.Signal) error {
+	if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
+		select {
+		case err := <-done:
+			return err
+		case <-s.signals:
+			_ = child.Kill()
+			return <-done
+		case <-time.After(shutdownGrace):
+		}
+	}
+	_ = child.Signal(sig)
+	select {
+	case err := <-done:
+		return err
+	case <-s.signals:
+	case <-time.After(shutdownGrace):
+	}
+	_ = child.Kill()
+	return <-done
 }

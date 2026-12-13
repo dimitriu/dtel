@@ -29,7 +29,7 @@ func ReadJSON(r io.Reader) ([]telemetry.Record, error) {
 		return nil, err
 	}
 	packet, _ := root.(map[string]any)
-	if _, err := d.Token(); err != io.EOF {
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("expected one OTLP request per input")
 	}
 	var path string
@@ -50,14 +50,16 @@ func ReadJSON(r io.Reader) ([]telemetry.Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts := protojson.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 64}
+	opts := protojson.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: maxDepth}
 	return decodeBatch(path, b, opts.Unmarshal)
 }
 
 // Enforce the budget while reading, before building large arrays. OTLP
 // IDs are hex strings. Marshal decoded bytes as base64 for protojson.
 func (b *budget) readJSON(d *json.Decoder, field string, depth int) (any, error) {
-	if depth > 64 {
+	// A repeated message adds both an array and an object to JSON.
+	// Bound the token walk here. protojson enforces the message depth.
+	if depth > 2*maxDepth {
 		return nil, errors.New("OTLP JSON nesting limit exceeded")
 	}
 	token, err := d.Token()

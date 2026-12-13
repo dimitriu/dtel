@@ -17,12 +17,14 @@ type CSV struct {
 	err    error
 }
 
+// NewCSV starts a CSV stream with a header in the requested field order.
 func NewCSV(dst io.Writer, fields []string) *CSV {
 	c := &CSV{w: bufio.NewWriter(dst), fields: fields, row: make([]string, len(fields))}
 	c.err = c.write(fields)
 	return c
 }
 
+// Append projects a record onto the selected columns.
 func (c *CSV) Append(r Record) error {
 	if c.err != nil {
 		return c.err

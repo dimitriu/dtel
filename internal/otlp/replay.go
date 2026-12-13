@@ -62,9 +62,12 @@ func Replay(ctx context.Context, r io.Reader, endpoint, headers string) error {
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	reader := bufio.NewReader(r)
 	for i := 1; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var header [headerSize]byte
 		_, err := io.ReadFull(reader, header[:])
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {

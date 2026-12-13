@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -285,15 +284,17 @@ func points(res row, scope *common.InstrumentationScope, m *metrics.Metric, emit
 			}
 		}
 	default:
-		return fmt.Errorf("metric %q lacks data", m.Name)
+		return errors.New("metric lacks data")
 	}
 	return nil
 }
 
 const (
-	maxRecords  = 50_000
-	maxMessages = 200_000
-	maxScalars  = 200_000
+	maxDepth     = 64
+	maxBatchSize = 16 << 20
+	maxRecords   = 50_000
+	maxMessages  = 200_000
+	maxScalars   = 200_000
 )
 
 type budget struct{ messages, records, scalars int }
@@ -337,7 +338,7 @@ func (b *budget) repeated(kind protoreflect.Kind, data []byte) error {
 
 // Walk message boundaries before materializing the tree.
 func (limits *budget) check(b []byte, desc protoreflect.MessageDescriptor, depth int) error {
-	if depth > 64 {
+	if depth > maxDepth {
 		return errors.New("OTLP nesting limit exceeded")
 	}
 	var record bool
@@ -375,7 +376,10 @@ func (limits *budget) check(b []byte, desc protoreflect.MessageDescriptor, depth
 			}
 			b = b[n:]
 		}
-		if field != nil && field.IsPacked() {
+		if field != nil && field.IsList() && field.Message() == nil {
+			if !field.IsPacked() {
+				value = nil // a repeated string or byte string counts once
+			}
 			if err := limits.repeated(field.Kind(), value); err != nil {
 				return err
 			}
@@ -384,9 +388,9 @@ func (limits *budget) check(b []byte, desc protoreflect.MessageDescriptor, depth
 	return nil
 }
 
-// Validate and bound a whole request before publishing any of its rows.
-func batch(path string, b []byte) ([]telemetry.Record, error) {
-	opts := proto.UnmarshalOptions{RecursionLimit: 64, DiscardUnknown: true}
+// Decode validates a complete protobuf export before returning its rows.
+func Decode(path string, b []byte) ([]telemetry.Record, error) {
+	opts := proto.UnmarshalOptions{RecursionLimit: maxDepth, DiscardUnknown: true}
 	return decodeBatch(path, b, func(data []byte, m proto.Message) error {
 		var limits budget
 		if err := limits.check(data, m.ProtoReflect().Descriptor(), 1); err != nil {
@@ -408,7 +412,7 @@ func decodeBatch(path string, b []byte, unmarshal func([]byte, proto.Message) er
 			return err
 		}
 		size += buf.Len()
-		if size > 16<<20 || len(records) >= maxRecords {
+		if size > maxBatchSize || len(records) >= maxRecords {
 			return errors.New("expanded batch exceeds limit")
 		}
 		record, err := telemetry.Parse(bytes.Clone(buf.Bytes()[:buf.Len()-1]))
@@ -418,5 +422,8 @@ func decodeBatch(path string, b []byte, unmarshal func([]byte, proto.Message) er
 		records = append(records, record)
 		return nil
 	})
-	return records, err
+	if err != nil {
+		return nil, err
+	}
+	return records, nil
 }

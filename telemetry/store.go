@@ -19,7 +19,51 @@ import (
 
 var signals = []string{"log", "span", "metric"}
 
-const frameSize = 64 << 10
+const (
+	frameSize      = 64 << 10
+	manifestFile   = "manifest.json"
+	incompleteFile = "incomplete"
+)
+
+// CheckSeal checks that the writer published a manifest.
+func CheckSeal(dir string) error {
+	_, err := os.Stat(filepath.Join(dir, manifestFile))
+	return err
+}
+
+// IsRun recognizes a sealed archive or a live writer's index.
+func IsRun(dir string) (bool, error) {
+	for _, name := range []string{manifestFile, "logs.idx", "spans.idx", "metrics.idx"} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode().IsRegular() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// MarkIncomplete releases followers after a writer fails or disappears.
+// Only the presence of the marker matters to readers.
+func MarkIncomplete(dir string) error {
+	if err := CheckSeal(dir); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, incompleteFile), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString("true\n")
+	return errors.Join(err, f.Close())
+}
 
 // One fixed-size entry per published frame: offset, length, min and max
 // timestamp, then a checksum of the preceding 28 bytes. Little endian.
@@ -159,8 +203,13 @@ func (w *Writer) Flush() error {
 }
 
 // Close seals the directory only after all files have closed successfully.
-func (w *Writer) Close() error {
-	if err := w.finish(); err != nil {
+func (w *Writer) Close() (err error) {
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, MarkIncomplete(w.dir))
+		}
+	}()
+	if err := w.finish(false); err != nil {
 		return err
 	}
 	manifest := map[string]seal{}
@@ -171,22 +220,27 @@ func (w *Writer) Close() error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(w.dir, "manifest.json")
+	path := filepath.Join(w.dir, manifestFile)
 	if err := os.WriteFile(path+".tmp", b, 0600); err != nil {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
 }
 
-// Abort closes the files but leaves the directory unsealed. Valid rows
-// remain available for diagnosis after an input error.
-func (w *Writer) Abort() error { return w.finish() }
+// Abort leaves published rows available and reports cleanup failures.
+// The caller already has any error returned by Append or Flush.
+func (w *Writer) Abort() error {
+	return errors.Join(w.finish(true), MarkIncomplete(w.dir))
+}
 
-func (w *Writer) finish() error {
+func (w *Writer) finish(aborting bool) error {
 	if w.encoder == nil {
 		return os.ErrClosed
 	}
-	err := w.Flush()
+	var err error
+	if !aborting || w.err == nil {
+		err = w.Flush()
+	}
 	for _, f := range w.files {
 		err = errors.Join(err, f.data.Close(), f.index.Close())
 	}
