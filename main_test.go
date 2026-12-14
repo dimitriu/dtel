@@ -3174,6 +3174,138 @@ func TestSubmitRetry(t *testing.T) {
 	}
 }
 
+// Run the shipped scripts through main using the bundled captures. The shell
+// gets a private PATH entry so every dtel invocation uses this test binary.
+func TestExamples(t *testing.T) {
+	if os.Getenv("DTEL_TEST_EXAMPLES") != "1" {
+		t.Skip("set DTEL_TEST_EXAMPLES=1 with Bash and jq on PATH")
+	}
+	check := func(name, script string) {
+		t.Run(name, func(t *testing.T) {
+			c := newCLI(t)
+			c.check(0, "", "--", "bash", "-euo", "pipefail", "-c", `
+cd examples
+work=$DTEL_DIR
+ln -s "$DTEL_BIN" "$work/dtel"
+export PATH="$work:$PATH" DTEL_TEST_ROLE=cli
+`+script)
+		})
+	}
+
+	check("PetClinicLauncher", `
+# Record the arguments before launching Maven or the agent.
+mkdir "$work/bin"
+ln -s /bin/echo "$work/bin/dtel"
+ln -s /bin/echo "$work/bin/mvn"
+export PATH="$work/bin:$PATH" PETCLINIC="$work" AGENT="$work/agent.jar"
+touch "$work/pom.xml" "$AGENT"
+selected=$(petclinic/capture.sh selected "$work/selected")
+full=$(petclinic/capture.sh full "$work/full")
+[[ $selected == *" -Dtest=PetClinicIntegrationTests,CrashControllerIntegrationTests,PetClinicConcurrencyTests test" ]]
+[[ $full == *" mvn "* && $full == *" test" && $full != *"-Dtest="* ]]
+`)
+
+	check("PetClinicRegistration", `
+# Add the two expected crash requests to the saved registration trace.
+jq -c 'if .attr["db.sql.table"] == "types" then .duration_ns="1000000000" else . end' \
+  petclinic/registration.ndjson > "$work/rows"
+jq -nc '
+  {v:1,ts:"1",service:"petclinic",res:{},attr:{"http.route":"/oups","http.response.status_code":500}} |
+  (range(2) as $i | . + {trace_id:($i|tostring),span_id:"1"} |
+    (. + {signal:"span",kind:"SERVER",name:"GET /oups",status:"ERROR",attr:(.attr + {"http.request.method":"GET"})}),
+    (. + {signal:"log",sev_num:17})),
+  (. + {signal:"metric",name:"http.server.request.duration",kind:"histogram",temporality:"cumulative",histogram:{count:"2"}})
+' >> "$work/rows"
+for variant in slow missing; do
+  jq -c --arg variant "$variant" 'select($variant == "slow" or .attr["db.operation"] != "UPDATE")' "$work/rows" |
+    dtel write --report-file "$work/$variant.json" -
+  run=$(jq -er .directory "$work/$variant.json")
+  # A write has no command exit. Model a successful Maven command.
+  jq '.exit_code = 0' "$work/$variant.json" > "$run/report.json"
+  code=0
+  petclinic/check.sh "$run" || code=$?
+  if [[ $variant == slow ]]; then test "$code" = 0; else test "$code" = 1; fi
+done
+`)
+
+	check("OpenObserve", `
+# Model an unsampled recovery using the two BuildReport series in the sample.
+dtel slice --signal metric openobserve/outage.ndjson | jq -s '
+  ["healthy","outage","recovery"] as $names |
+  {signal_counts:{logs:4,spans:0,metrics:4},
+   phases:[$names[] | {phase:.,status:(if .=="outage" then 500 else 200 end),
+     traceparent:"-00",span_count:0,unmatched_logs:(if .=="outage" then 2 else 1 end),error_log_count:(if .=="outage" then 1 else 0 end)}],
+   metric_series:[.[] | select(.attr.operation=="BuildReport") |
+     (if .attr.outcome=="success" then 2 else 1 end) as $count |
+     {service,dimensions:.attr,value:$count} |
+     . + {name:"dotnet_demo.requests"}, . + {name:"dotnet_demo.operation.duration",histogram:{count:$count}}]}
+' > "$work/dashboard"
+verify() {
+  jq -e --arg mode unsampled --argjson report '{"logs":4,"spans":0,"metrics":4}' \
+    --argjson markers '[{"name":"healthy"},{"name":"outage"},{"name":"recovery"}]' -f openobserve/verify.jq
+}
+verify < "$work/dashboard"
+for change in '(.metric_series[] | .value) = 1' \
+              '(.metric_series[] | select(.histogram) | .histogram.count) = 1' \
+              '.phases[1].error_log_count = 0'; do
+  code=0
+  jq "$change" "$work/dashboard" | verify || code=$?
+  test "$code" = 5
+done
+`)
+
+	check("WholeRun", `
+dtel write --store "$work/runs" --report-file "$work/job.json" openobserve/outage.ndjson
+run=$(jq -er .directory "$work/job.json")
+DTEL_LIMIT=1 DTEL_FORMAT=otlp-json ./sample.sh "$run" "$work/sample" 100 |
+  jq -e '.logs == 9 and .spans == 14 and .span_errors == 4'
+DTEL_SIGNAL=log ./export.sh "$run" "$work/export" ndjson
+dtel stats "$work/export/rows.ndjson" | jq -e '.logs == 9 and .spans == 14 and .metrics == 3'
+reject_archive() {
+  code=0
+  ./export.sh "$1" "$2/inside" archive || code=$?
+  test "$code" = 2
+  test ! -e "$run/inside"
+}
+ln -s "$run" "$work/link"
+reject_archive "$run" "$run"
+reject_archive "$run" "$work/link"
+upper="$work/RUNS/$(basename "$run")"
+if [[ $upper -ef $run ]]; then
+  reject_archive "$run" "$upper"
+  reject_archive "$upper" "$run"
+fi
+./export.sh "$run" "$work/outside" archive
+test -s "$work/outside/run.tar.gz"
+`)
+
+	check("Replay", `
+# Set the resume point inside the wrapper, after dtel clears inherited options.
+DTEL_ID=parent DTEL_TEST_EXIT=0 dtel --preserve-otlp --report-file "$work/job.json" -- \
+  "$DTEL_BIN" -test.run=^TestProducer$
+run=$(jq -er .directory "$work/job.json")
+DTEL_FROM_BATCH=3 COLLECTOR_URL=$DTEL_ENDPOINT ./export.sh "$run" "$work/sent" replay
+dtel slice "$run" > "$work/expected"
+dtel slice "$work" > "$work/actual"
+cmp "$work/expected" "$work/actual"
+`)
+
+	check("TimestampOrder", `
+jq -nc '
+  {v:1,service:"demo",res:{},attr:{}} |
+  (. + {signal:"span",kind:"SERVER",ts:("-1000000001","-1","0","999999999","1000000000")}),
+  (. + {signal:"log",body:"x",ts:("-1","-10","9","1700000000000000001","1700000000000000000")}),
+  (range(1;3) as $n | . + {signal:"metric",ts:((999999998+$n)|tostring),kind:"histogram",
+    name:"http.server.request.duration",unit:"s",temporality:"cumulative",
+    histogram:{explicitBounds:[0.1],bucketCounts:[$n,0],count:$n}})
+' | dtel slice - | jq -L . -es '
+  include "panels";
+  (server_windows(1) | map(.requests) == [1,1,2,1] and .[1].window_start == "1969-12-31T23:59:59Z") and
+  (log_patterns[0] | .first_ts == "-10" and .last_ts == "1700000000000000001") and
+  (http_budget(0.1)[0].observations == 2)'
+`)
+}
+
 // External tools run only in the opt-in integration job. Their input comes
 // from dtel's main just as it would in a CI reporting step.
 func TestDestinations(t *testing.T) {

@@ -32,8 +32,15 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 op
   test -s "$dir/LICENSE" && test -s "$dir/THIRD_PARTY_NOTICES" || exit 1
   grep -Fxq 'internal/snapref/LICENSE' "$dir/THIRD_PARTY_NOTICES"
   grep -Fxq 'zstd/internal/xxhash/LICENSE.txt' "$dir/THIRD_PARTY_NOTICES"
+  test -s "$dir/README.md"
+  test -s "$dir/REFERENCE.md"
+  test -s "$dir/scripts/README.md"
   test -s "$dir/testdata/jq/JQ-REPORT.md"
   test -s "$dir/testdata/jq/JQ-REPORT-clickstack-catalogue.md"
+  while IFS= read -r file; do
+    test -s "$dir/$file"
+    case "$file" in *.sh|*/hooks/*) test -x "$dir/$file" ;; esac
+  done < scripts/examples.txt
   go version -m "$dir/dtel" > "$dir/build"
   grep -q "GOOS=${target%-*}$" "$dir/build"
   grep -q "GOARCH=${target#*-}$" "$dir/build"
@@ -41,6 +48,11 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 op
   if [ "$host" = "$target" ]; then
     echo "$target: running native smoke test"
     sh "$dir/smoke.sh" "$dir/dtel" "$version"
+    # Exercise the bundled captures without the application toolchains.
+    for sample in openobserve/outage petclinic/registration; do
+      env -i PATH="$PATH" "$dir/dtel" stats "$dir/examples/$sample.ndjson" > "$stage/stats"
+      grep -Eq '"span_errors":[1-9]' "$stage/stats"
+    done
     echo "$target: passed"
     executed=true
   else

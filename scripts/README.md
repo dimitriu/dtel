@@ -121,13 +121,21 @@ The coverage script runs the CLI suite through main and lists any
 production function that the suite never reached. It excludes the
 fuzzers, which run in-process for coverage feedback.
 
-The integration tests are opt-in locally. They need the .NET 11 SDK with NuGet access
-or cached packages, or the database tools on PATH. The export test uses
-duckdb, sqlite3, initdb, pg_ctl and psql. Run it as a non-root user.
-It starts a temporary PostgreSQL instance on a private Unix socket.
+The integration tests are opt-in locally. TestExamples uses Bash, jq 1.7
+or newer and the bundled samples. It checks the scripts and queries
+without downloading either application. TestDotnet needs the .NET 11 SDK
+with NuGet access or cached packages. TestDestinations uses duckdb,
+sqlite3, initdb, pg_ctl and psql. Run it as a non-root user. It starts
+a temporary PostgreSQL instance on a private Unix socket.
 
+    DTEL_TEST_EXAMPLES=1 go test -count=1 -run '^TestExamples$' .
     DTEL_TEST_DOTNET=1 go test -count=1 -run '^TestDotnet$' .
     DTEL_TEST_EXPORTS=1 go test -count=1 -run '^TestDestinations$' .
+
+On macOS, put the system Bash first to check the PetClinic launcher
+under Bash 3.2 and exercise archive aliases on a case-insensitive volume.
+
+    PATH="/usr/bin:/bin:$PATH" DTEL_TEST_EXAMPLES=1 go test -count=1 -run '^TestExamples$' .
 
 The [jq test report](../testdata/jq/JQ-REPORT.md) includes 22 shell
 pipelines and instructions for comparing them with DuckDB or Python.
@@ -144,14 +152,19 @@ Tail time runs from just before the producer exits until dtel returns.
 # Download a release
 
 In an empty directory on Linux amd64, use the GitHub CLI to download one
-archive and its checksums. Set version to a specific tag to pin a CI job.
+archive and its checksums. Run the block in a script or subshell.
+Set version to a specific tag to pin a CI job. The full archive includes
+the samples starting with v0.1.4. Earlier releases require a separate
+copy of the [examples directory](../examples/README.md). In GitHub
+Actions, set `GH_TOKEN` to `${{ github.token }}` for the download step
+and grant read access to repository contents.
 
     set -eu
     version=$(gh release view -R dimitriu/dtel --json tagName --jq .tagName)
     archive="dtel-$version-linux-amd64.tar.gz"
     gh release download "$version" -R dimitriu/dtel -p "$archive" -p SHA256SUMS
     awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c -
-    tar -xzf "$archive" dtel
+    tar -xzf "$archive"
     ./dtel --version
 
 
@@ -199,6 +212,11 @@ the verification. Versioned builds select Go 1.27.5 automatically.
 Each archive in dist/dev is named dtel-dev-TARGET.tar.gz. The targets
 are linux-amd64, linux-arm64, darwin-amd64, darwin-arm64, freebsd-amd64,
 openbsd-amd64 and netbsd-amd64. Darwin means macOS.
+
+The release builder includes only the example files named in
+`scripts/examples.txt`. Add new walkthrough files there. Keep generated
+captures and dependency directories outside the checkout. Verification
+checks that the example scripts and hooks are executable.
 
 Verification requires exactly seven archives, checks SHA256SUMS and
 reads each binary's build settings with go version -m. Locally it runs

@@ -1,0 +1,64 @@
+name: PetClinic telemetry
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Prepare the workload
+        shell: bash
+        run: |
+          WORK="$RUNNER_TEMP/dtel-petclinic"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          examples/petclinic/setup.sh "$WORK/deps"
+          mkdir "$WORK/bin"
+          CGO_ENABLED=0 go build -o "$WORK/bin/dtel" .
+          echo "$WORK/bin" >> "$GITHUB_PATH"
+      - name: Run the selected upstream tests
+        shell: bash
+        run: |
+          export PETCLINIC="$WORK/deps/spring-petclinic" AGENT="$WORK/deps/agent.jar"
+          examples/petclinic/capture.sh selected "$WORK/capture" 2>&1 | tee "$WORK/maven.log"
+      - name: Report and verify telemetry
+        if: always()
+        shell: bash
+        run: |
+          run=$(jq -er '.directory | select(type == "string" and length > 0)' "$WORK/capture/job.json")
+          test -d "$run"
+          dtel report "$run"
+          examples/petclinic/dashboard.sh "$run" > "$WORK/dashboard.json"
+          examples/petclinic/text.sh "$run"
+          examples/petclinic/check.sh "$run"
+      - name: Archive available capture rows
+        if: always()
+        shell: bash
+        run: |
+          if [[ -d "$WORK/capture/runs" ]]; then
+            tar -czf "$WORK/runs.tar.gz" -C "$WORK/capture" runs
+          fi
+      - name: Upload this run and the Maven results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: petclinic-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          path: |
+            ${{ env.WORK }}/capture/job.json
+            ${{ env.WORK }}/dashboard.json
+            ${{ env.WORK }}/runs.tar.gz
+            ${{ env.WORK }}/maven.log
+            ${{ env.WORK }}/deps/spring-petclinic/target/surefire-reports

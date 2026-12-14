@@ -107,7 +107,7 @@ jobs:
       - name: Install local database tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends sqlite3 postgresql-16 postgresql-client-16
+          sudo apt-get install -y --no-install-recommends jq sqlite3 postgresql-16 postgresql-client-16
           echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
           cd "$RUNNER_TEMP"
           curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o duckdb.tar.gz
@@ -115,15 +115,17 @@ jobs:
           mkdir tools
           tar -xzf duckdb.tar.gz -C tools duckdb
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
-      - name: Check .NET ingestion, SQL and Parquet
+      - name: Check .NET ingestion, examples, SQL and Parquet
         env:
           DTEL_TEST_DOTNET: '1'
+          DTEL_TEST_EXAMPLES: '1'
           DTEL_TEST_EXPORTS: '1'
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         shell: bash
         run: |
-          go test -count=1 -v -run '^(TestDotnet|TestDestinations)$' . | tee "$RUNNER_TEMP/tests"
+          go test -count=1 -v -run '^(TestDotnet|TestExamples|TestDestinations)$' . | tee "$RUNNER_TEMP/tests"
           grep -F -- '--- PASS: TestDotnet (' "$RUNNER_TEMP/tests"
+          grep -F -- '--- PASS: TestExamples (' "$RUNNER_TEMP/tests"
           grep -F -- '--- PASS: TestDestinations (' "$RUNNER_TEMP/tests"
 
   build:
