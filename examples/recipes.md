@@ -1,8 +1,10 @@
 # Reports and exports for both projects
 
 Start with a full [PetClinic](petclinic/guide.md) or
-[OpenObserve](openobserve/guide.md) capture. Use jq 1.7 or newer and a clean
-Bash shell without inherited `DTEL_*` filters.
+[OpenObserve](openobserve/guide.md) capture. Use Bash and jq 1.7 or newer.
+Clear inherited `DTEL_*` filters before running the queries. The
+`sample.sh` and `export.sh` scripts clear row filters themselves so they
+can read the whole run.
 In a script or subshell, use `set -euo pipefail`.
 In an interactive shell, use `set -o pipefail` so an incomplete capture
 does not end your session.
@@ -138,7 +140,8 @@ dtel --store "$out/issues" --run-id "$id" --limit 3
 ## Export destinations
 
 [export.sh](export.sh) saves `report.json` and `stats.json` with each
-export. It requires a finished, complete run. Check the command status
+export. It requires a finished, complete run. Choose a destination
+outside the run directory for an archive. Check the command status
 before publishing files. A failed conversion can leave partial output.
 
 | Mode | Output and purpose | Additional tool |
@@ -183,11 +186,11 @@ dtel stats "$run"
 dtel stats "$copy"
 ```
 
-Compare signal and error counts. Replay sends the stored requests in order.
-It does not reproduce test execution, hook files, or the original timing
-between requests. A collector can accept a batch even when its response
-is lost. Read [replay and retries](../REFERENCE.md#replay-and-retries)
-before resuming a submission.
+Compare signal and error counts. `export.sh` always replays the whole run
+from batch 1, even when `DTEL_FROM_BATCH` is set. To resume a submission,
+use [`dtel submit --from-batch`](../REFERENCE.md#replay-and-retries) directly.
+A collector can accept a batch even when its response is lost. Replay
+preserves request order but omits test execution, hook files and timing.
 
 To import a producer's JSON export instead, follow the
 [OTLP JSON import](../scripts/README.md#import-an-otlp-json-request).

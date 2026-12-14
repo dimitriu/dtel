@@ -6,9 +6,23 @@ if (( $# != 3 )); then
   echo "usage: $0 RUN OUTDIR {ndjson|zstd|csv|spreadsheet|sqlite|duckdb|parquet|postgres|archive|replay}" >&2
   exit 2
 fi
-run=$(cd -- "$1" && pwd -P)
+# Export the entire run even when the caller has set interactive filters.
+unset DTEL_SIGNAL DTEL_SERVICE DTEL_TRACE DTEL_FROM DTEL_TO DTEL_LIMIT DTEL_REGEXP
+unset CDPATH
+run=$(cd -P -- "$1" && pwd -P)
+if [[ $3 == archive ]]; then
+  parent=$(cd -P -- "$(dirname -- "$2")" && pwd -P)
+  # Different spellings can refer to the same directory on macOS.
+  while [[ -n $parent ]]; do
+    if [[ $parent -ef $run ]]; then
+      echo 'choose a destination outside the run' >&2
+      exit 2
+    fi
+    parent=${parent%/*}
+  done
+fi
 mkdir -- "$2"
-cd -- "$2"
+cd -P -- "$2"
 dtel report "$run" > report.json
 dtel stats "$run" > stats.json
 
@@ -57,11 +71,10 @@ case $3 in
     fi
     ;;
   archive)
-    case "$PWD/" in "$run/"*) echo 'choose a destination outside the run' >&2; exit 2 ;; esac
     tar -czf run.tar.gz -C "$(dirname "$run")" -- "$(basename "$run")"
     ;;
   replay)
-    dtel submit --endpoint "${COLLECTOR_URL:?set COLLECTOR_URL to a collector base URL}" "$run"
+    dtel submit --from-batch 1 --endpoint "${COLLECTOR_URL:?set COLLECTOR_URL to a collector base URL}" "$run"
     ;;
   *) echo "unknown export: $3" >&2; exit 2 ;;
 esac

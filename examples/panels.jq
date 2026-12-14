@@ -1,4 +1,14 @@
 # Input to each panel is an array of v1 rows for one capture.
+
+# Split signed nanoseconds before converting to numbers so jq keeps every digit.
+def time_key:
+  .ts | (if startswith("-") then -1 else 1 end) as $sign
+  | ("0000000000" + ltrimstr("-"))
+  | [(.[:-9] | tonumber) * $sign, (.[-9:] | tonumber) * $sign];
+
+def unix_second:
+  time_key | if .[1] < 0 then .[0] - 1 else .[0] end;
+
 # Prefer the logging framework's template when available. Group the first
 # line only, so a stack trace does not create one group per line number.
 def log_patterns:
@@ -10,19 +20,20 @@ def log_patterns:
          | gsub("[0-9]+([.][0-9]+)?"; "#"))})
   | group_by([.service, .severity, .scope, .pattern])
   | map(.[0] + {events: length, traces: (map(.trace_id // empty) | unique | length),
-                first_ts: (min_by(.ts).ts), last_ts: (max_by(.ts).ts)}
+                first_ts: (min_by(time_key).ts), last_ts: (max_by(time_key).ts)}
         | del(.ts, .trace_id))
   | sort_by(-.events, .service, .pattern);
 
 # Count completions, not child operations. Use a nearest-rank p95.
 def server_windows($seconds):
+  def window_start: unix_second / $seconds | floor * $seconds;
   if ($seconds | type) != "number" or $seconds < 1 or ($seconds | floor) != $seconds
   then error("window must be a positive integer number of seconds") else . end
   | map(select(.signal == "span" and .kind == "SERVER"))
-  | group_by([.service, (.ts[:-9] | tonumber / $seconds | floor)])
+  | group_by([.service, window_start])
   | map((map(.duration_ns // empty | tonumber) | sort) as $ns
         | (map(select(.status == "ERROR")) | length) as $errors
-        | {service: .[0].service, window_start: (.[0].ts[:-9] | tonumber / $seconds | floor * $seconds | todateiso8601),
+        | {service: .[0].service, window_start: (.[0] | window_start | todateiso8601),
            requests: length, per_second: (length / $seconds), errors: $errors,
            error_pct: (100 * $errors / length),
            p95_ms: ($ns | if length > 0 then .[(length * 0.95 | ceil) - 1] / 1e6 else null end)});
@@ -49,7 +60,7 @@ def http_budget($seconds):
   map(select(.signal == "metric" and .name == "http.server.request.duration"
              and .kind == "histogram" and .unit == "s" and .temporality == "cumulative"))
   | group_by([.service, .res, .scope, .attr, .start_ts])
-  | map(max_by(.ts)
+  | map(max_by(time_key)
         | (.histogram.explicitBounds | index($seconds)) as $edge
         | if $edge == null then error("threshold must match a histogram bound in seconds") else . end
         | {service, status: .attr["http.response.status_code"],

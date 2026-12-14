@@ -6,12 +6,14 @@ if (( $# != 2 )); then
   echo "usage: $0 {selected|full} OUTPUT_DIRECTORY" >&2
   exit 2
 fi
+out=$2
 case $1 in
   selected)
-    tests=('-Dtest=PetClinicIntegrationTests,CrashControllerIntegrationTests,PetClinicConcurrencyTests')
+    export SPRING_DOCKER_COMPOSE_ENABLED=false
+    set -- -Dtest=PetClinicIntegrationTests,CrashControllerIntegrationTests,PetClinicConcurrencyTests
     ;;
   full)
-    tests=()
+    set --
     ;;
   *)
     echo "expected selected or full" >&2
@@ -28,20 +30,17 @@ test -f "$checkout/pom.xml"
 test -r "$agent"
 command -v dtel >/dev/null
 command -v mvn >/dev/null
-mkdir -p -- "$(dirname -- "$2")"
-mkdir -- "$2"
-out=$(cd -- "$2" && pwd)
+mkdir -p -- "$(dirname -- "$out")"
+mkdir -- "$out"
+out=$(cd -- "$out" && pwd)
 
 export OTEL_SERVICE_NAME=petclinic
 export OTEL_TRACES_EXPORTER=otlp OTEL_LOGS_EXPORTER=otlp OTEL_METRICS_EXPORTER=otlp
 export OTEL_METRIC_EXPORT_INTERVAL="${OTEL_METRIC_EXPORT_INTERVAL:-1000}"
 export OTEL_TRACES_SAMPLER="${OTEL_TRACES_SAMPLER:-parentbased_always_on}"
 export SERVER_ADDRESS=127.0.0.1
-if [[ $1 == selected ]]; then
-  export SPRING_DOCKER_COMPOSE_ENABLED=false
-fi
 
 cd -- "$checkout"
 exec dtel --store "$out/runs" --report-file "$out/job.json" \
   --preserve-otlp --hooks "$example/hooks" -- \
-  mvn -B -ntp "-DargLine=-javaagent:\"$agent\"" "${tests[@]}" test
+  mvn -B -ntp "-DargLine=-javaagent:\"$agent\"" "$@" test

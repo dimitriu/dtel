@@ -121,13 +121,21 @@ The coverage script runs the CLI suite through main and lists any
 production function that the suite never reached. It excludes the
 fuzzers, which run in-process for coverage feedback.
 
-The integration tests are opt-in locally. They need the .NET 11 SDK with NuGet access
-or cached packages, or the database tools on PATH. The export test uses
-duckdb, sqlite3, initdb, pg_ctl and psql. Run it as a non-root user.
-It starts a temporary PostgreSQL instance on a private Unix socket.
+The integration tests are opt-in locally. TestExamples uses Bash, jq 1.7
+or newer and the bundled samples. It checks the scripts and queries
+without downloading either application. TestDotnet needs the .NET 11 SDK
+with NuGet access or cached packages. TestDestinations uses duckdb,
+sqlite3, initdb, pg_ctl and psql. Run it as a non-root user. It starts
+a temporary PostgreSQL instance on a private Unix socket.
 
+    DTEL_TEST_EXAMPLES=1 go test -count=1 -run '^TestExamples$' .
     DTEL_TEST_DOTNET=1 go test -count=1 -run '^TestDotnet$' .
     DTEL_TEST_EXPORTS=1 go test -count=1 -run '^TestDestinations$' .
+
+On macOS, put the system Bash first to check the PetClinic launcher
+under Bash 3.2 and exercise archive aliases on a case-insensitive volume.
+
+    PATH="/usr/bin:/bin:$PATH" DTEL_TEST_EXAMPLES=1 go test -count=1 -run '^TestExamples$' .
 
 The [jq test report](../testdata/jq/JQ-REPORT.md) includes 22 shell
 pipelines and instructions for comparing them with DuckDB or Python.

@@ -6,6 +6,8 @@ if (( $# != 3 )) || ! [[ $3 =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
   echo "usage: $0 RUN OUTDIR PERCENT (integer 0..100)" >&2
   exit 2
 fi
+# Both passes and the derived run must include every row of each chosen trace.
+unset DTEL_SIGNAL DTEL_SERVICE DTEL_TRACE DTEL_FROM DTEL_TO DTEL_LIMIT DTEL_REGEXP
 mkdir -- "$2"
 dtel report "$1" > "$2/source.json"
 dtel slice --signal span "$1" | jq -n --argjson pct "$3" '
@@ -24,6 +26,6 @@ dtel slice --signal log,span "$1" |
   jq -Rr --slurpfile ids "$2/traces.json" '
     (fromjson | .trace_id) as $id | select($id != null and $ids[0][$id])
   ' > "$2/selected.ndjson"
-dtel write --store "$2/runs" --report-file "$2/job.json" "$2/selected.ndjson"
+dtel write --format ndjson --store "$2/runs" --report-file "$2/job.json" "$2/selected.ndjson"
 rm "$2/selected.ndjson"
 dtel stats "$(jq -er .directory "$2/job.json")"

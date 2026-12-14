@@ -37,13 +37,12 @@ jobs:
         if: always()
         shell: bash
         run: |
-          if [[ -f "$WORK/capture/job.json" ]]; then
-            run=$(jq -er .directory "$WORK/capture/job.json")
-            dtel report "$run"
-            examples/petclinic/dashboard.sh "$run" > "$WORK/dashboard.json"
-            examples/petclinic/text.sh "$run"
-            examples/petclinic/check.sh "$run"
-          fi
+          run=$(jq -er '.directory | select(type == "string" and length > 0)' "$WORK/capture/job.json")
+          test -d "$run"
+          dtel report "$run"
+          examples/petclinic/dashboard.sh "$run" > "$WORK/dashboard.json"
+          examples/petclinic/text.sh "$run"
+          examples/petclinic/check.sh "$run"
       - name: Archive available capture rows
         if: always()
         shell: bash

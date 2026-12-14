@@ -229,7 +229,10 @@ jq -s 'map({signal_counts, phases: [.phases[] |
 ```
 
 All three runs passed the verifier. These totals include startup
-and shutdown telemetry.
+and shutdown telemetry. For each outcome, the verifier compares the
+BuildReport request counter and duration histogram count with the
+recorded HTTP responses. The unsampled outage must also have an error
+log with the request's trace ID.
 
 | Workload | HTTP statuses | Logs | Spans | Error spans | Metric points |
 | --- | --- | ---: | ---: | ---: | ---: |

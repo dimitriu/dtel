@@ -347,9 +347,10 @@ source checkout. Copy it to `.github/workflows/petclinic.yml` to enable it. It b
 checkout, fetches the pinned test dependencies, and runs the selected
 suite with `pipefail`. A separate reporting step prints the final report and
 counts, builds the JSON dashboard, prints a short terminal report, and
-checks for complete capture, expected
-HTTP 500s, a directly linked error log, a repository-to-JDBC path and the
-HTTP duration histogram. It runs after a failed test step as well.
+checks for a complete capture, the expected HTTP 500s, a directly linked
+error log and the HTTP duration histogram. For the HTTP 200 registration,
+it checks that the failed `UPDATE pets` ran under `OwnerRepository.saveAndFlush`.
+The check runs even after a test failure and fails if the job report is missing.
 The artifact step uploads the Maven log, Surefire reports, available run
 rows and the dashboard. The run archive contains the retained OTLP bodies.
 

@@ -19,28 +19,32 @@ def outage:
   .services == ["dotnet_demo-reporting-service"] and
   any(.error_spans[]; .name == "BuildReport") and
   any(.error_log_links[]; .operation == "call audit-service" and .span_status == "ERROR");
-def positive_series($name; $dimensions):
-  any(.metric_series[]; .service == "dotnet_demo-reporting-service" and
-      .name == $name and .dimensions == $dimensions and .value > 0);
+
+# The dashboard keeps one final cumulative point per stream.
+def check_outcome($outcome; $status):
+  ([.phases[] | select(.status == $status)] | length) as $expected
+  | [.metric_series[] | select(.service == "dotnet_demo-reporting-service" and
+       .dimensions.operation == "BuildReport" and .dimensions.outcome == $outcome)] as $series
+  | ([$series[] | select(.name == "dotnet_demo.requests") | .value] | add // 0) as $requests
+  | ([$series[] | select(.name == "dotnet_demo.operation.duration") |
+       .histogram.count | tonumber] | add // 0) as $observations
+  | require($requests == $expected;
+            "BuildReport \($outcome) counter was \($requests), expected \($expected)")
+  | require($observations == $expected;
+            "BuildReport \($outcome) histogram counted \($observations), expected \($expected)");
 
 require(.signal_counts == ($report | {logs, spans, metrics}); "slice counts differ from the final report")
 | require(.signal_counts.logs > 0 and .signal_counts.metrics > 0; "missing logs or metrics")
 | require(([.phases[] | {name: .phase, trace_id, span_id: .marker_id}] | sort_by(.name)) ==
            ($markers | map({name, trace_id, span_id})); "request context differs from marker context")
-| require(positive_series("dotnet_demo.requests"; {operation: "BuildReport", outcome: "success"});
-          "missing cumulative success counter")
-| require(positive_series("dotnet_demo.operation.duration"; {operation: "BuildReport", outcome: "success"});
-          "missing success latency histogram")
+| check_outcome("success"; 200)
+| check_outcome("failure"; 500)
 | if $mode == "baseline" then
     require([.phases[].phase] == ["healthy"] and all(.phases[]; tail("-01") and success);
             "baseline did not produce the expected cross-service trace")
   else
     require([.phases[].phase] == ["healthy", "outage", "recovery"] and
             [.phases[].status] == [200, 500, 200]; "incorrect incident HTTP outcomes")
-    | require(positive_series("dotnet_demo.requests"; {operation: "BuildReport", outcome: "failure"});
-              "missing cumulative failure counter")
-    | require(positive_series("dotnet_demo.operation.duration"; {operation: "BuildReport", outcome: "failure"});
-              "missing failure latency histogram")
     | if $mode == "incident" then
         require(all(.phases[]; tail("-01")) and (.phases[0] | success) and
                 (.phases[1] | outage) and (.phases[2] | success);
@@ -52,6 +56,7 @@ require(.signal_counts == ($report | {logs, spans, metrics}); "slice counts diff
       elif $mode == "unsampled" then
         require(all(.phases[]; tail("-00") and .span_count == 0 and .unmatched_logs > 0);
                 "unsampled requests did not retain logs while dropping spans")
+        | require(.phases[1].error_log_count > 0; "missing unsampled outage error log")
       else
         error("unknown workload")
       end
