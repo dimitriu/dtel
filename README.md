@@ -183,7 +183,7 @@ only the binary. The [saved samples](examples/README.md) are in this
 checkout and in archives starting with v0.1.4.
 
 ```sh
-CGO_ENABLED=0 go install github.com/dimitriu/dtel@v0.1.3
+CGO_ENABLED=0 go install github.com/dimitriu/dtel@v0.1.4
 ```
 
 From this checkout, build the binary and put it on PATH for this shell.
