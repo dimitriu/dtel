@@ -111,4 +111,7 @@ outage logs and metrics.
 
 Use the [guide](guide.md) for live capture, deeper jq queries, exports,
 replay and a CI gate. The [dtel README](../../README.md) shows the
-strict test, which exits 1 on the outage response.
+strict test, which exits 1 on the outage response. For an ASCII trace
+waterfall and metric charts of any finished run, run
+[../demo/augment.sh](../demo/augment.sh) (see
+[../demo/README.md](../demo/README.md)).

@@ -137,3 +137,6 @@ The default suite passed 79 of 83 discovered tests and exercised both POST route
 [PetClinic guide](guide.md) covers setup, live following, tail sampling,
 exports, replay, and the CI template. Combine this dashboard with
 [smaller shared queries](../recipes.md#build-a-report-from-smaller-queries).
+For an ASCII trace waterfall and metric charts of any finished run, run
+[../demo/augment.sh](../demo/augment.sh) (see
+[../demo/README.md](../demo/README.md)).

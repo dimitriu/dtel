@@ -172,6 +172,19 @@ published rows remain readable.
   databases. For [OTLP replay](REFERENCE.md#replay-and-retries), add
   `--preserve-otlp` before the command starts.
 
+## Documentation
+
+| Read this | For |
+| --- | --- |
+| this README | what dtel does, a two-minute quickstart, a first investigation |
+| [REFERENCE.md](REFERENCE.md) | concepts, command semantics, troubleshooting |
+| [examples/README.md](examples/README.md) | guided investigations on the bundled samples |
+| [examples/recipes.md](examples/recipes.md) | task-oriented reports, sampling and export recipes |
+| [examples/demo/README.md](examples/demo/README.md) | runnable demo scenarios, instant and in containers |
+| example guides | full walkthroughs: [PetClinic](examples/petclinic/guide.md), [OpenObserve](examples/openobserve/guide.md) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | testing and the release process (maintainers) |
+| [docs/HANDOVER-v0.1.4.md](docs/HANDOVER-v0.1.4.md) | historical v0.1.4 release notes |
+
 ## Build and install
 
 [Download and verify a release](scripts/README.md#download-a-release)
