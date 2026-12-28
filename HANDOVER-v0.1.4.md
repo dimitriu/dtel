@@ -145,7 +145,7 @@ and the [OTLP exporter](https://github.com/advisories/GHSA-4625-4j76-fww9).
 Before release
 --------------
 
-Keep CLI tests in `main_test.go` and run the [Go checks](scripts/README.md#testing),
+Keep CLI tests in `main_test.go` and run the [Go checks](CONTRIBUTING.md#testing),
 including both mandatory lint commands. Keep analysis in shell pipelines
 where practical. The [jq report](testdata/jq/JQ-REPORT.md) contains 22
 examples and the [SQL catalogue](testdata/jq/JQ-REPORT-clickstack-catalogue.md)
@@ -156,5 +156,5 @@ on GitHub without publishing, run the manual matrix and check its commit.
 
     gh workflow run release.yml --ref release/v0.1.4 -f version=v0.1.4
 
-Review the results before merging. Follow the [release procedure](scripts/README.md#release-archives)
+Review the results before merging. Follow the [release procedure](CONTRIBUTING.md#release-archives)
 to validate the exact merge commit before signing a tag.

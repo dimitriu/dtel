@@ -1,0 +1,74 @@
+# dtel demo pipeline: OpenObserve reporting/audit on real data.
+#
+# Run locally with act (https://github.com/nektos/act):
+#   act -W examples/demo/workflows/openobserve.yml --rm
+# or via the runner:  examples/demo/act.sh openobserve
+#
+# The job clones the pinned openobserve/demo checkout from GitHub,
+# builds the two service roles with the .NET SDK, runs the incident
+# workload (healthy request, audit outage, recovery) under dtel, then
+# augments the test results with the captured traces and metrics.
+# Everything runs in the job container; act streams the output and
+# removes the container afterwards.
+name: dtel-demo-openobserve
+on: [push, workflow_dispatch]
+
+env:
+  DTEL_VERSION: v0.1.4
+  WORK: /tmp/dtel-demo
+  DEMO_PIN: b189d0cdf759c926c6c15b8c91e4d8031e24c32e
+  DEMO_SHA256: be208d7f11df497d04e4d1540c6264dbbdae7b90bace2a5a2a11647439b8deff
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    # Derived runner image (.NET 11 SDK plus a real /var/run directory;
+    # see images/openobserve.Dockerfile). act.sh builds it locally
+    # before running. To run this workflow on GitHub Actions instead,
+    # push the image to a registry or switch back to the upstream
+    # mcr.microsoft.com/dotnet/sdk:11.0 image.
+    container: dtel-demo/openobserve:act
+    steps:
+      - name: Install jq, curl and the dtel release binary
+        run: |
+          apt-get update -qq && apt-get install -y -qq jq curl >/dev/null
+          mkdir -p "$WORK" && cd "$WORK"
+          archive="dtel-${DTEL_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/dimitriu/dtel/releases/download/${DTEL_VERSION}/${archive}"
+          curl -fsSL -o SHA256SUMS \
+            "https://github.com/dimitriu/dtel/releases/download/${DTEL_VERSION}/SHA256SUMS"
+          grep " ${archive}\$" SHA256SUMS | sha256sum -c -
+          tar -xzf "$archive"
+          install -m 755 dtel /usr/local/bin/dtel
+          dtel --version
+          # To demo a local dtel checkout instead of the release, build it
+          # here from the act-mounted workspace (needs Go 1.26+ on PATH):
+          #   CGO_ENABLED=0 go build -o /usr/local/bin/dtel .
+
+      - name: Clone and build the pinned OpenObserve demo
+        run: |
+          cd "$WORK"
+          curl -fsSL "https://codeload.github.com/openobserve/demo/tar.gz/${DEMO_PIN}" \
+            -o demo.tar.gz
+          printf '%s  %s\n' "$DEMO_SHA256" demo.tar.gz | sha256sum -c -
+          mkdir demo
+          tar -xzf demo.tar.gz -C demo --strip-components=1
+          dotnet build demo/src/dotnet_demo.Platform/dotnet_demo.Platform.csproj \
+            --configuration Release --output "$WORK/build"
+          echo "DLL=$WORK/build/dotnet_demo.Platform.dll" >> "$GITHUB_ENV"
+
+      - name: Run the incident workload under dtel
+        run: |
+          ./examples/openobserve/capture.sh "$DLL" "$WORK/incident"
+          echo "RUN=$(jq -er .directory "$WORK/incident/job.json")" >> "$GITHUB_ENV"
+
+      - name: Augment the test results with traces and metrics
+        run: |
+          # The story: the test expects the outage HTTP 500 and passes;
+          # the waterfall shows which dependency call failed.
+          trace=$(dtel slice --signal span "$RUN" |
+            jq -r 'select(.status == "ERROR") | .trace_id' | head -1)
+          AUGMENT_GATE=warn \
+          AUGMENT_METRICS='dotnet_demo\.|http\.server\.request\.duration|process\.memory' \
+            ./examples/demo/augment.sh "$RUN" "$trace"

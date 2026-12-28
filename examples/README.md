@@ -1,5 +1,9 @@
 # Investigate a test failure
 
+New here? Run [demo/demo.sh](demo/demo.sh) for a guided, zero-dependency
+tour of both projects, or [demo/act.sh](demo/act.sh) for real pipelines
+in containers (needs act and Docker). See [demo/README.md](demo/README.md).
+
 From the repository root or an extracted v0.1.4 archive, put dtel
 on PATH and enter the examples directory. For a source checkout, build
 first with `CGO_ENABLED=0 go build -o dtel .` (Go 1.26 or newer).

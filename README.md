@@ -1,7 +1,50 @@
 # dtel - Disposable telemetry
 
-Run a command under dtel to capture its OpenTelemetry logs, spans and
-metrics in a local directory. In this [example](examples/README.md#reproduce-the-failing-test),
+dtel captures the OpenTelemetry logs, spans and metrics of one command
+execution in a local directory, and queries them back later. It has two
+modes:
+
+* **Capture** — `dtel [CAPTURE OPTIONS] -- PROGRAM [ARG ...]` runs a
+  program under a loopback OTLP/HTTP receiver, sets the endpoint and
+  protocol for the program and its children, and stores the telemetry
+  as NDJSON rows plus a report in a run directory.
+* **Query** — `dtel [OPTIONS] [PATTERN]` and the `stats`, `slice`,
+  `csv`, `report`, `write`, `submit` and `mark` commands read those
+  rows back, from a run directory, a file, a store or stdin — in the
+  same shell, in CI, or on another machine.
+
+```text
+your test ──OTLP/HTTP──▶ dtel receiver ──▶ run directory (NDJSON + report.json)
+    │                                                              │
+    └── stdout/stderr stay unchanged          dtel stats / slice / csv /
+                                                  report / write ──▶ analysis
+```
+
+New to dtel? [Try it in two minutes](#try-it-in-two-minutes), read the
+[concepts](REFERENCE.md#concepts), or go straight to the
+[CLI reference](REFERENCE.md).
+
+## Try it in two minutes
+
+With dtel on PATH (see [Build and install](#build-and-install)), run
+the bundled demo: two simulated CI jobs that augment their test
+results with traces and metrics. It needs only Bash and jq — no JDK,
+.NET SDK, Docker or network:
+
+```sh
+./examples/demo/demo.sh
+```
+
+For a real pipeline that clones the upstream projects from GitHub and
+captures live telemetry in a container, run `./examples/demo/act.sh`
+instead (needs [act](https://github.com/nektos/act) and Docker; see
+[examples/demo/README.md](examples/demo/README.md)). To try the query
+commands by hand without any application,
+[import one OTLP JSON log](scripts/README.md#import-an-otlp-json-request).
+
+## Why did the request fail?
+
+In this [example](examples/README.md#reproduce-the-failing-test),
 a service stops during the test.
 
 ```sh
@@ -34,8 +77,11 @@ exit code and kept the capture on disk.
 Use a new report path each time. If `job.json` exists, dtel stops before
 starting the command.
 
+[Try the demo](examples/demo/README.md) |
 [Try the saved data](examples/README.md) |
 [Reproduce this failure](examples/README.md#reproduce-the-failing-test) |
+[Concepts](REFERENCE.md#concepts) |
+[Troubleshooting](REFERENCE.md#troubleshooting) |
 [Install dtel](#build-and-install) |
 [CLI reference](REFERENCE.md)
 
@@ -48,7 +94,8 @@ No separate collector is needed.
 
 Replace `./integration.sh` with your test command. Start services inside
 the wrapper and wait for them to flush before the command exits.
-[Check exporter settings](REFERENCE.md#what-gets-captured) if counts are zero.
+If counts are zero, see [Troubleshooting](REFERENCE.md#troubleshooting)
+and [what gets captured](REFERENCE.md#what-gets-captured).
 
 ## Which operations failed?
 
@@ -148,5 +195,5 @@ dtel --version
 ```
 
 [Local installation](REFERENCE.md#local-installation) |
-[Tests](scripts/README.md#testing) |
-[Release archives](scripts/README.md#release-archives)
+[Tests](CONTRIBUTING.md#testing) |
+[Release archives](CONTRIBUTING.md#release-archives)
