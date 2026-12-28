@@ -96,11 +96,11 @@ errors. For CSV output, missing, null and empty fields all become
 quoted empty strings.
 
 Configuration options map to uppercase environment variables with the
-`DTEL_` prefix and underscores in place of hyphens. For example,
-`--service` overrides `DTEL_SERVICE`. The `--endpoint` option uses
-`DTEL_SUBMIT_ENDPOINT`. Input arguments replace the colon-separated
-`DTEL_INPUT` list. A pattern overrides `DTEL_REGEXP`. Use `--debug=false`
-to override `DTEL_DEBUG=true`. Help and version are command-line only.
+`DTEL_` prefix and underscores in place of hyphens, so `--service`
+overrides `DTEL_SERVICE`; use `--debug=false` to override
+`DTEL_DEBUG=true`. See `dtel --help` for the full mapping, including
+`DTEL_SUBMIT_ENDPOINT`, `DTEL_INPUT` and `DTEL_REGEXP`. Help and version
+are command-line only.
 
 Live and incomplete runs
 ------------------------
