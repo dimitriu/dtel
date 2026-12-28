@@ -5,10 +5,28 @@ from the pinned [OpenObserve demo](https://github.com/openobserve/demo/tree/b189
 stops audit for one request, then brings it back. The database work is
 simulated by the demo.
 
-Start with [build and capture](guide.md#build-and-capture). Run the queries
-below from `examples/openobserve/` with `run` set to the incident capture.
+Start with [build and capture](guide.md#build-and-capture) and see
+[Prerequisites](#prerequisites) for the variables the queries use.
 The output shown is from a Debian amd64 run with .NET SDK 11.0.101.
 The [examples index](../README.md) includes a bundled outage sample.
+
+## Prerequisites
+
+Run the commands below from `examples/openobserve/` with Bash, jq, curl
+and dtel on PATH. They use three variables from
+[build and capture](guide.md#build-and-capture):
+
+```bash
+work=$(mktemp -d)                                   # scratch directory
+dll="$work/build/dotnet_demo.Platform.dll"          # the guide builds this
+./capture.sh "$dll" "$work/incident"                # one incident capture
+run=$(jq -er .directory "$work/incident/job.json")  # its run directory
+```
+
+The capture needs the .NET 11 SDK; the guide pins the demo revision and
+verifies its checksum. To reuse an existing capture instead, set `run`
+to its directory and skip the capture line. Sections that capture again
+derive their own run variables from the job reports.
 
 ## Did the test fail, or did an individual request fail?
 

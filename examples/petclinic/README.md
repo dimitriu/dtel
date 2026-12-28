@@ -4,6 +4,31 @@ Eight upstream tests exercise HTTP requests, expected crashes, and concurrent
 pet registration on H2. [Set up the pinned checkout and Java agent](guide.md#prepare-the-workspace)
 or start with the [bundled registration.ndjson trace](../README.md) (34 spans).
 
+## Prerequisites
+
+The commands below need Bash, jq 1.7 or newer, dtel on PATH, and a JDK
+and Maven for the captures (the [guide](guide.md#prepare-the-workspace)
+pins JDK 25 and Maven 3.10.x). They use two variables; set them from the
+repository root:
+
+```bash
+example="$PWD/examples/petclinic"
+work=$(mktemp -d)
+```
+
+`capture.sh` also reads `PETCLINIC` and `AGENT`, which the guide's setup
+step exports:
+
+```bash
+"$example/setup.sh" "$work/deps"   # pinned checkout and agent, needs network
+export PETCLINIC="$work/deps/spring-petclinic"
+export AGENT="$work/deps/agent.jar"
+```
+
+Skip the setup when `PETCLINIC` and `AGENT` already point at copies you
+have. Each section below derives its own run variables (`selected`,
+`head_run`, `full`) from the job reports.
+
 ## Why did a passing test run produce errors?
 
 ```bash
