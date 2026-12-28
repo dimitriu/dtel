@@ -8,19 +8,19 @@ The CLI, capture format and Go dependencies are unchanged.
 What is ready
 -------------
 
-* The [README](README.md) opens with a failing HTTP test. The
-  [reference](REFERENCE.md) covers input selection, capture states,
+* The [README](../README.md) opens with a failing HTTP test. The
+  [reference](../REFERENCE.md) covers input selection, capture states,
   receiver limits, hooks, signals and replay. Release archives now
   include both files and check that they are present.
 * The README pins the last published version. Update its install example
   once v0.1.4 is available through the Go module proxy.
-* The [two walkthroughs](examples/README.md) use the upstream revisions
+* The [two walkthroughs](../examples/README.md) use the upstream revisions
   pinned below. Each one records real tests, builds a dashboard, checks
   telemetry relationships and demonstrates exports. The release builder
   takes the example file list from `scripts/examples.txt`.
 * Each project README pairs terminal commands with output. Its `guide.md`
   covers setup and detailed analysis. Use `text.sh` for job logs and
-  `dashboard.sh` for JSON. The [saved samples](examples/README.md)
+  `dashboard.sh` for JSON. The [saved samples](../examples/README.md)
   let readers try queries without installing either application.
 * The opening test deliberately expects HTTP 200 after stopping audit.
   Its exit 1 and complete capture came from a separate strict run.
@@ -31,13 +31,13 @@ What is ready
 Debian amd64 validation
 -----------------------
 
-The selected [PetClinic tests](examples/petclinic/README.md) passed twice.
+The selected [PetClinic tests](../examples/petclinic/README.md) passed twice.
 The default Maven invocation discovered 83 tests. It passed 79 and skipped
 four Docker-dependent MySQL and PostgreSQL tests. Use an isolated runner
-to exercise those four. The [CI template](examples/petclinic/ci.yml) is
+to exercise those four. The [CI template](../examples/petclinic/ci.yml) is
 opt-in. Measure it on a clean runner before scheduling regular builds.
 
-The pinned [OpenObserve demo](examples/openobserve/README.md) has no
+The pinned [OpenObserve demo](../examples/openobserve/README.md) has no
 upstream .NET test target. Its external suite runs reporting and audit,
 checks HTTP 200, 500 and 200 across an outage and restart, then verifies
 the service edge, linked logs and metrics. The healthy-only and unsampled
@@ -59,7 +59,7 @@ service, completion time bucket, request count, error count and p95.
 The independent query used `read_json_objects` on the NDJSON export,
 selected SERVER spans, grouped by service and integer end time divided
 by 5,000,000,000, and used `quantile_disc` on duration in nanoseconds.
-The [dashboard guide](examples/recipes.md#build-a-report-from-smaller-queries)
+The [dashboard guide](../examples/recipes.md#build-a-report-from-smaller-queries)
 explains why server errors and error spans give different counts.
 
 These results predate the final documentation review. Rebuild and verify
@@ -145,10 +145,10 @@ and the [OTLP exporter](https://github.com/advisories/GHSA-4625-4j76-fww9).
 Before release
 --------------
 
-Keep CLI tests in `main_test.go` and run the [Go checks](CONTRIBUTING.md#testing),
+Keep CLI tests in `main_test.go` and run the [Go checks](../CONTRIBUTING.md#testing),
 including both mandatory lint commands. Keep analysis in shell pipelines
-where practical. The [jq report](testdata/jq/JQ-REPORT.md) contains 22
-examples and the [SQL catalogue](testdata/jq/JQ-REPORT-clickstack-catalogue.md)
+where practical. The [jq report](../testdata/jq/JQ-REPORT.md) contains 22
+examples and the [SQL catalogue](../testdata/jq/JQ-REPORT-clickstack-catalogue.md)
 records the corresponding queries.
 
 Branch pushes do not start the release workflow. To validate a candidate
@@ -156,5 +156,5 @@ on GitHub without publishing, run the manual matrix and check its commit.
 
     gh workflow run release.yml --ref release/v0.1.4 -f version=v0.1.4
 
-Review the results before merging. Follow the [release procedure](CONTRIBUTING.md#release-archives)
+Review the results before merging. Follow the [release procedure](../CONTRIBUTING.md#release-archives)
 to validate the exact merge commit before signing a tag.
