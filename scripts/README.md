@@ -1,8 +1,7 @@
 # Formats, exports and releases
 
 User-facing recipes: row formats, CSV and database exports, importing
-OTLP JSON, and downloading a release. Maintainer documentation (testing,
-release process) is in [CONTRIBUTING.md](../CONTRIBUTING.md).
+OTLP JSON, and downloading a release.
 
 ## Export recipes
 

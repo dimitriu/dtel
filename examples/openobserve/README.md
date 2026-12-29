@@ -7,7 +7,6 @@ simulated by the demo.
 
 Start with [build and capture](guide.md#build-and-capture) and see
 [Prerequisites](#prerequisites) for the variables the queries use.
-The output shown is from a Debian amd64 run with .NET SDK 11.0.101.
 The [examples index](../README.md) includes a bundled outage sample.
 
 ## Prerequisites

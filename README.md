@@ -182,8 +182,6 @@ published rows remain readable.
 | [examples/recipes.md](examples/recipes.md) | task-oriented reports, sampling and export recipes |
 | [examples/demo/README.md](examples/demo/README.md) | runnable demo scenarios, instant and in containers |
 | example guides | full walkthroughs: [PetClinic](examples/petclinic/guide.md), [OpenObserve](examples/openobserve/guide.md) |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | testing and the release process (maintainers) |
-| [docs/HANDOVER-v0.1.4.md](docs/HANDOVER-v0.1.4.md) | historical v0.1.4 release notes |
 
 ## Build and install
 
@@ -207,6 +205,4 @@ export PATH="$PWD:$PATH"
 dtel --version
 ```
 
-[Local installation](REFERENCE.md#local-installation) |
-[Tests](CONTRIBUTING.md#testing) |
-[Release archives](CONTRIBUTING.md#release-archives)
+[Local installation](REFERENCE.md#local-installation)

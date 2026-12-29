@@ -53,8 +53,8 @@ jq '{exit: .job.exit_code, capture: .job.capture,
   "$out/dashboard.json"
 ```
 
-On the selected PetClinic tests we saw six error spans in three traces,
-including two failed server spans. During the OpenObserve outage we saw
+The selected PetClinic tests produced six error spans in three traces,
+including two failed server spans. The OpenObserve outage produced
 four error spans in a single trace with one failed server span. Both
 jobs exited zero. Counting every error span as a failed request would
 inflate the failure rate in both applications.
@@ -87,7 +87,7 @@ dtel slice --signal metric "$run" |
   jq -L .. -s 'include "panels"; http_budget(0.1)' | tee "$out/http.json"
 ```
 
-Our two PetClinic HTTP 500 responses both finished within 100 ms. The
+The two PetClinic HTTP 500 responses both finished within 100 ms. The
 OpenObserve reporting 500 took longer. Its reporting histogram also
 counted three HTTP 200 responses, including the readiness check. The
 application counter counted only the two successful report builds.

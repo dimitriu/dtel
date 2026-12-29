@@ -34,7 +34,8 @@ which executes them in Docker containers exactly like GitHub Actions:
 
 act streams all pipeline output to the terminal and removes the
 containers when the run finishes (`--rm` plus a final sweep in
-`act.sh`). Extra act flags go through `ACT_ARGS`.
+`act.sh`, scoped to this demo's workflows so unrelated act runs are
+never touched). Extra act flags go through `ACT_ARGS`.
 
 Requirements: act on PATH, a **real Docker daemon** (rootless podman
 is known to break act's exec), network access to GitHub, the container
@@ -55,8 +56,11 @@ downloads Maven dependencies, so it takes a few minutes.
   `container:`, so the `runs-on` image is unused; the mapping only
   stops act from prompting interactively for a default image.
 
-To run a workflow on real GitHub Actions instead, push the derived
-image to a registry or switch `container:` back to the upstream image
+To run a workflow on real GitHub Actions instead, copy it into
+`.github/workflows/` first — GitHub only reads workflows from that
+directory, so the copies in `examples/demo/workflows/` never trigger on
+their own — then push the derived image to a registry or switch
+`container:` back to the upstream image
 (`maven:3.10.3-eclipse-temurin-25`, `mcr.microsoft.com/dotnet/sdk:11.0`);
 GitHub-hosted runners are not affected by the CopyToContainer bug.
 

@@ -302,7 +302,7 @@ Troubleshooting
 | `rejected_requests` > 0 | A receiver limit was hit (body size, concurrency, records per request) | See [receiver limits](#receiver-limits); a rejected export leaves the capture incomplete even when a retry succeeds |
 | Late rows are missing | Services exported after the receiver closed | Wait for services to flush before the command exits; exports sent after close are lost even when the report says `complete` |
 | dtel ran a program instead of searching, or the reverse | Argument disambiguation | Put `--` before a program, use `--regexp` for a pattern that looks like a command, flag or path; see [selecting inputs](#selecting-inputs) |
-| A search exits 2 but printed rows | The run being read is incomplete or still running | The rows are still usable; wait for the run to seal, or read intact signals separately with `--signal` |
+| A search exits 2 but printed rows | The run being read is incomplete (failed or abandoned), or a `--follow` wait timed out | The rows are still usable; read intact signals separately with `--signal`; see [live and incomplete runs](#live-and-incomplete-runs) |
 | dtel refuses to start the command | The report file already exists | Use a new report path for each run; dtel never overwrites an existing file |
 | A hook seems to stall the run | The hook waits for the final report | Use `dtel stats` inside a hook for a snapshot and read the final report after dtel exits; see [hooks and environment](#hooks-and-environment) |
 

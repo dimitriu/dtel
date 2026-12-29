@@ -57,7 +57,6 @@ capture() {
   run=$(jq -er .directory "$3")
   # A write has no command exit; patch the report to model the test result.
   jq --argjson code "$4" '.exit_code = $code' "$3" > "$run/report.json"
-  cp "$3" "$work/last-job.json"
 }
 
 report_line() {

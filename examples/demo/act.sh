@@ -40,11 +40,15 @@ if [[ ${DOCKER_HOST:-} == *podman* ]] || docker version 2>/dev/null | grep -qi p
 fi
 
 # Best-effort cleanup of anything act leaves behind. act --rm already
-# removes job containers; this sweeps leftovers by name and network.
+# removes job containers; this sweeps leftovers from THIS demo only.
+# act names job containers act-<workflow>-<job>-<hash>, so the filter
+# matches this demo's workflows (dtel-demo-*) and never an unrelated
+# act run; if the naming ever changes, the sweep is a no-op rather than
+# a removal of someone else's containers.
 cleanup() {
-  docker ps -aq --filter "name=act-" 2>/dev/null |
+  docker ps -aq --filter "name=act-dtel-demo" 2>/dev/null |
     xargs -r docker rm -f >/dev/null 2>&1 || true
-  docker network ls -q --filter "name=act-" 2>/dev/null |
+  docker network ls -q --filter "name=act-dtel-demo" 2>/dev/null |
     xargs -r docker network rm >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
