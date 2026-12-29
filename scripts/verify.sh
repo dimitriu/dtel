@@ -1,6 +1,11 @@
 #!/bin/sh
-# Verify packaged binaries on any build host. Execute only the native one.
+# Verify packaged binaries and documentation on any build host.
+# Execute only the native binary.
 set -eu
+# The caller may export GOOS/GOARCH for cross builds (scripts/release.sh
+# does). This script executes the native binary, so build its tools for
+# the host regardless of the inherited environment.
+unset GOOS GOARCH
 version=${1:-dev}
 case "$version" in ''|.|..|*[!0-9A-Za-z._-]*) echo "invalid version" >&2; exit 2;; esac
 out=$PWD/dist/$version
@@ -22,6 +27,13 @@ trap 'rm -rf "$stage"' EXIT
   fi
   cmp "$stage/checksums" SHA256SUMS
 )
+# The archive ships a subset of the checkout, so documentation links must
+# resolve against the packaged files, not only against the repository.
+go build -o "$stage/linkcheck" scripts/linkcheck.go
+docdir=$stage/doccheck
+mkdir "$docdir"
+tar -xzf "$out/dtel-$version-linux-amd64.tar.gz" -C "$docdir"
+"$stage/linkcheck" "$docdir"
 executed=false
 for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 openbsd-amd64 netbsd-amd64; do
   name=dtel-$version-$target.tar.gz
@@ -35,7 +47,6 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 op
   test -s "$dir/README.md"
   test -s "$dir/REFERENCE.md"
   test -s "$dir/scripts/README.md"
-  test -s "$dir/testdata/jq/JQ-REPORT.md"
   test -s "$dir/testdata/jq/JQ-REPORT-clickstack-catalogue.md"
   while IFS= read -r file; do
     test -s "$dir/$file"

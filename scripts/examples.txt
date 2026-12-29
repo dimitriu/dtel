@@ -1,4 +1,15 @@
 examples/README.md
+examples/demo/README.md
+examples/demo/act.sh
+examples/demo/augment.sh
+examples/demo/demo.sh
+examples/demo/gen-metrics.jq
+examples/demo/images/openobserve.Dockerfile
+examples/demo/images/petclinic.Dockerfile
+examples/demo/metrics.jq
+examples/demo/waterfall.jq
+examples/demo/workflows/openobserve.yml
+examples/demo/workflows/petclinic.yml
 examples/export.sh
 examples/openobserve/README.md
 examples/openobserve/capture.sh

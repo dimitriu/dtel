@@ -10,8 +10,7 @@ for short queries and observed output.
 ## Prepare the workspace
 
 Use Bash, curl, tar, jq, JDK 25, Maven 3.10.x and dtel. The upstream POM declares
-Java 17 as its minimum. These results used JDK 25.0.5 and Maven 3.10.3 on
-Debian amd64. From the dtel checkout, put the v0.1.4 binary on PATH, or [build
+Java 17 as its minimum. From the dtel checkout, put the v0.1.4 binary on PATH, or [build
 it from this checkout](../../README.md#build-and-install).
 
 ```bash

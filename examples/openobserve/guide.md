@@ -74,10 +74,9 @@ jq -c '{state, logs, spans, span_errors, metrics}' "$run/live.ndjson"
 jq -s 'map({name, trace_id, span_id}) | sort_by(.name)' "$run"/markers/*.json
 ```
 
-The incident capture on Debian amd64 with .NET SDK 11.0.101
-finished with exit code 0, capture `complete` and zero rejected
-requests. The last two follower snapshots showed all final counts
-before and after the writer closed.
+The incident capture finished with exit code 0, capture `complete` and
+zero rejected requests. The last two follower snapshots showed all final
+counts before and after the writer closed.
 
 ```json
 {"state":"running","logs":31,"spans":23,"span_errors":4,"metrics":136}

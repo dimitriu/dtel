@@ -1,0 +1,66 @@
+# dtel demo pipeline: Spring PetClinic on real data.
+#
+# Run locally with act (https://github.com/nektos/act):
+#   act -W examples/demo/workflows/petclinic.yml --rm
+# or via the runner:  examples/demo/act.sh petclinic
+#
+# The job clones the pinned spring-petclinic checkout from GitHub,
+# downloads the pinned OpenTelemetry Java agent, runs the selected
+# Maven tests under dtel, then augments the test results with the
+# captured traces and metrics. Everything runs in the job container;
+# act streams the output and removes the container afterwards.
+name: dtel-demo-petclinic
+on: [push, workflow_dispatch]
+
+env:
+  DTEL_VERSION: v0.1.4
+  WORK: /tmp/dtel-demo
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    # Derived runner image (JDK 25 + Maven 3.10.3 plus a real /var/run
+    # directory; see images/petclinic.Dockerfile). act.sh builds it
+    # locally before running. To run this workflow on GitHub Actions
+    # instead, push the image to a registry or switch back to the
+    # upstream maven:3.10.3-eclipse-temurin-25 image.
+    container: dtel-demo/petclinic:act
+    steps:
+      - name: Install jq, curl and the dtel release binary
+        run: |
+          apt-get update -qq && apt-get install -y -qq jq curl >/dev/null
+          mkdir -p "$WORK" && cd "$WORK"
+          archive="dtel-${DTEL_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/dimitriu/dtel/releases/download/${DTEL_VERSION}/${archive}"
+          curl -fsSL -o SHA256SUMS \
+            "https://github.com/dimitriu/dtel/releases/download/${DTEL_VERSION}/SHA256SUMS"
+          grep " ${archive}\$" SHA256SUMS | sha256sum -c -
+          tar -xzf "$archive"
+          install -m 755 dtel /usr/local/bin/dtel
+          dtel --version
+          # To demo a local dtel checkout instead of the release, build it
+          # here from the act-mounted workspace (needs Go 1.26+ on PATH):
+          #   CGO_ENABLED=0 go build -o /usr/local/bin/dtel .
+
+      - name: Clone the pinned PetClinic checkout and fetch the agent
+        run: |
+          ./examples/petclinic/setup.sh "$WORK/deps"
+          echo "PETCLINIC=$WORK/deps/spring-petclinic" >> "$GITHUB_ENV"
+          echo "AGENT=$WORK/deps/agent.jar" >> "$GITHUB_ENV"
+
+      - name: Run the selected tests under dtel
+        run: |
+          ./examples/petclinic/capture.sh selected "$WORK/selected"
+          echo "RUN=$(jq -er .directory "$WORK/selected/job.json")" >> "$GITHUB_ENV"
+
+      - name: Augment the test results with traces and metrics
+        run: |
+          # The story: the suite passes, but one registration trace hides a
+          # failed SQL UPDATE under HTTP 200. Select that trace explicitly.
+          trace=$(dtel slice --signal span "$RUN" |
+            jq -r 'select(.status == "ERROR" and .attr["db.operation"] == "UPDATE")
+                   | .trace_id' | head -1)
+          AUGMENT_GATE=warn \
+          AUGMENT_METRICS='http\.server\.request\.duration|jvm\.memory\.used' \
+            ./examples/demo/augment.sh "$RUN" "$trace"

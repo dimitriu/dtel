@@ -1,9 +1,9 @@
-# ClickStack / clickhouseexporter SQL catalogue (fetched 2026-12-13)
+# ClickStack / clickhouseexporter SQL catalogue
 
 All SQL below was copied from files fetched with curl. Three things to know before using it:
 
 - **Macros:** dashboard SQL contains `$__timeFilter(...)`, `$__timeInterval(...)`, `$__filters`, `${var}` and `{name:Type}` placeholders. They are reproduced as published; the documented expansions are in Q20.
-- **HyperDX-generated SQL:** this comes from Jest snapshot files. I removed the enclosing quotes and unescaped the backticks; the text is otherwise unchanged.
+- **HyperDX-generated SQL:** this comes from Jest snapshot files. The enclosing quotes were removed and the backticks unescaped; the text is otherwise unchanged.
 - **Schema drift:** several doc examples use a `TimestampTime` column that the current `otel_logs` schemas do not have (see section 1.5).
 
 Section 3 lists the source URLs and the results of the original downloads.
@@ -177,7 +177,7 @@ Differences from the exporter templates:
   - `otel_logs_kv_rollup_15m` and `otel_traces_kv_rollup_15m`: `(Timestamp DateTime, ColumnIdentifier LowCardinality(String), Key LowCardinality(String), Value String, count UInt64)`, `ENGINE = SummingMergeTree`, `ORDER BY (ColumnIdentifier, Key, Timestamp, Value)`.
   - Each is fed by a materialized view of the form `WITH elements AS (SELECT 'NativeColumn' AS ColumnIdentifier, toStartOfFifteenMinutes(Timestamp) AS Timestamp, '<col>' AS Key, CAST(<col> AS String) AS Value FROM otel_logs UNION ALL ...) SELECT Timestamp, ColumnIdentifier, Key, Value, count() AS count FROM elements GROUP BY Timestamp, ColumnIdentifier, Key, Value`.
 - **metrics_ts**: `CREATE TABLE IF NOT EXISTS ${DATABASE}.metrics_ts ENGINE = TimeSeries SETTINGS allow_experimental_time_series_table = 1;`
-- **Trace-id lookup:** of the seed files I downloaded (00002 to 00008), none defines an `otel_traces_trace_id_ts` table or view.
+- **Trace-id lookup:** none of the seed files (00002 to 00008) defines an `otel_traces_trace_id_ts` table or view.
 
 ### 1.4 Older schema shown in the ClickHouse "build your own" docs (otelcol-contrib v0.102.1)
 

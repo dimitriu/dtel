@@ -4,6 +4,22 @@ dtel reference
 See the [README](README.md) for a CI example and run `dtel --help` for the
 full list of options.
 
+Concepts
+--------
+
+| Term | Meaning |
+| --- | --- |
+| run | One execution of a wrapped command, or one `write`. Its data lives in a run directory named by a 32-digit hexadecimal ID. |
+| run directory | The directory holding one run: NDJSON row files, `report.json`, and optional side files such as markers, hook output and preserved OTLP requests. |
+| store | A directory of run directories. The default is `/tmp`; set `--store` or `DTEL_STORE` to keep a project's runs together. |
+| signal | One of `log`, `span` or `metric` — the three OpenTelemetry signal kinds dtel captures. |
+| row | One NDJSON line: a single log record, span or metric data point, normalized for search. See [row formats](scripts/README.md#row-formats). |
+| report | The `report.json` of a run: the wrapped command's exit code, the capture state and the counts. `dtel report` prints it. |
+| capture state | `running` (a writer is active), `complete` (finished cleanly) or `incomplete` (failed, interrupted or abandoned). An incomplete run can still yield rows. |
+| marker | A named boundary recorded inside a run with `dtel mark`, optionally printed as a `traceparent` header for a downstream request. |
+| replay | Sending a run's preserved OTLP requests to a collector with `dtel submit`. Requires `--preserve-otlp` at capture time. |
+| frame | One published batch of rows in a run directory. Followers (`--follow`) wait for new frames. |
+
 Reports and exit status
 -----------------------
 
@@ -80,11 +96,11 @@ errors. For CSV output, missing, null and empty fields all become
 quoted empty strings.
 
 Configuration options map to uppercase environment variables with the
-`DTEL_` prefix and underscores in place of hyphens. For example,
-`--service` overrides `DTEL_SERVICE`. The `--endpoint` option uses
-`DTEL_SUBMIT_ENDPOINT`. Input arguments replace the colon-separated
-`DTEL_INPUT` list. A pattern overrides `DTEL_REGEXP`. Use `--debug=false`
-to override `DTEL_DEBUG=true`. Help and version are command-line only.
+`DTEL_` prefix and underscores in place of hyphens, so `--service`
+overrides `DTEL_SERVICE`; use `--debug=false` to override
+`DTEL_DEBUG=true`. See `dtel --help` for the full mapping, including
+`DTEL_SUBMIT_ENDPOINT`, `DTEL_INPUT` and `DTEL_REGEXP`. Help and version
+are command-line only.
 
 Live and incomplete runs
 ------------------------
@@ -274,6 +290,21 @@ Searchable rows omit some details, including span events and links.
 Use `--preserve-otlp` to keep the original exports for replay. See
 [row formats](scripts/README.md#row-formats) and
 [receiver limits](#receiver-limits).
+
+
+Troubleshooting
+---------------
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| Counts are zero | The application does not export OTLP/HTTP with Protocol Buffers, or it overrides the endpoint dtel sets | See [what gets captured](#what-gets-captured); check the exporter settings and that services started by the test inherit the environment |
+| `capture` is `incomplete` | A request was rejected, dtel or the command was interrupted, or the run was abandoned | Check stderr for the first rejection; the report's `rejected_requests` counts them. Rows published so far remain readable |
+| `rejected_requests` > 0 | A receiver limit was hit (body size, concurrency, records per request) | See [receiver limits](#receiver-limits); a rejected export leaves the capture incomplete even when a retry succeeds |
+| Late rows are missing | Services exported after the receiver closed | Wait for services to flush before the command exits; exports sent after close are lost even when the report says `complete` |
+| dtel ran a program instead of searching, or the reverse | Argument disambiguation | Put `--` before a program, use `--regexp` for a pattern that looks like a command, flag or path; see [selecting inputs](#selecting-inputs) |
+| A search exits 2 but printed rows | The run being read is incomplete (failed or abandoned), or a `--follow` wait timed out | The rows are still usable; read intact signals separately with `--signal`; see [live and incomplete runs](#live-and-incomplete-runs) |
+| dtel refuses to start the command | The report file already exists | Use a new report path for each run; dtel never overwrites an existing file |
+| A hook seems to stall the run | The hook waits for the final report | Use `dtel stats` inside a hook for a snapshot and read the final report after dtel exits; see [hooks and environment](#hooks-and-environment) |
 
 
 Hooks and markers
