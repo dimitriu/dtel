@@ -53,7 +53,10 @@ jobs:
     if: needs.plan.outputs.version != ''
     strategy:
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        # macOS arm64 (macos-15) is excluded: its runner queue repeatedly
+        # exceeds the job timeout. The full Go test suite runs natively on
+        # the maintainer's Apple Silicon mac (ssh mac) instead.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,6 +139,9 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
+      # darwin/arm64 is built and validated natively on the maintainer's
+      # Apple Silicon mac (ssh mac); CI builds and publishes the other six.
+      DTEL_TARGETS: "linux/amd64 linux/arm64 darwin/amd64 freebsd/amd64 openbsd/amd64 netbsd/amd64"
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,7 +171,6 @@ jobs:
           - {os: linux, arch: amd64, runner: ubuntu-24.04}
           - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
           - {os: darwin, arch: amd64, runner: macos-15-intel}
-          - {os: darwin, arch: arm64, runner: macos-15}
           - {os: freebsd, arch: amd64, runner: ubuntu-24.04, bsd: '15.1'}
           - {os: openbsd, arch: amd64, runner: ubuntu-24.04, bsd: '7.9'}
           - {os: netbsd, arch: amd64, runner: ubuntu-24.04, bsd: '11.0'}

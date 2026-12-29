@@ -8,6 +8,9 @@ set -eu
 unset GOOS GOARCH
 version=${1:-dev}
 case "$version" in ''|.|..|*[!0-9A-Za-z._-]*) echo "invalid version" >&2; exit 2;; esac
+# Same target list as release.sh (os/arch pairs); inherited when called
+# from it, defaulted here for standalone runs.
+DTEL_TARGETS=${DTEL_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 openbsd/amd64 netbsd/amd64}
 out=$PWD/dist/$version
 host=$(go env GOHOSTOS)-$(go env GOHOSTARCH)
 stage=$(mktemp -d)
@@ -15,9 +18,11 @@ trap 'rm -rf "$stage"' EXIT
 (
   cd "$out"
   export LC_ALL=C
+  set -- $DTEL_TARGETS
+  expected=$#
   set -- dtel-*.tar.gz
-  if [ "$#" -ne 7 ]; then
-    echo "expected exactly seven release archives, found $#" >&2
+  if [ "$#" -ne "$expected" ]; then
+    echo "expected $expected release archives, found $#" >&2
     exit 1
   fi
   if command -v sha256sum >/dev/null; then
@@ -32,10 +37,14 @@ trap 'rm -rf "$stage"' EXIT
 go build -o "$stage/linkcheck" scripts/linkcheck.go
 docdir=$stage/doccheck
 mkdir "$docdir"
-tar -xzf "$out/dtel-$version-linux-amd64.tar.gz" -C "$docdir"
+# Any archive carries the same documentation; take the first one so this
+# works for narrowed target lists (e.g. a darwin/arm64-only macOS build).
+set -- "$out"/dtel-*.tar.gz
+tar -xzf "$1" -C "$docdir"
 "$stage/linkcheck" "$docdir"
 executed=false
-for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 freebsd-amd64 openbsd-amd64 netbsd-amd64; do
+for t in $DTEL_TARGETS; do
+  target=${t%/*}-${t#*/}
   name=dtel-$version-$target.tar.gz
   grep -Fq "  $name" "$out/SHA256SUMS"
   dir=$stage/$target

@@ -8,6 +8,11 @@ mkdir -p "$out"
 unset GOOS GOARCH
 export CGO_ENABLED=0 LC_ALL=C GOENV=off GOWORK=off GOFLAGS='' GOEXPERIMENT='' GOAMD64=v1 GOARM64=v8.0
 case "$version" in v[0-9]*) export GOTOOLCHAIN=go1.27.5 ;; esac
+# Target list as space-separated os/arch pairs. Defaults to all seven;
+# CI and the macOS build narrow it by setting DTEL_TARGETS. Exported so
+# the verify.sh call at the end inherits the same list.
+DTEL_TARGETS=${DTEL_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 openbsd/amd64 netbsd/amd64}
+export DTEL_TARGETS
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp LICENSE README.md REFERENCE.md scripts/smoke.sh "$stage/"
@@ -26,7 +31,7 @@ root=$(go env GOROOT)
 license=$root/LICENSE
 if [ ! -f "$license" ]; then license=$root/../LICENSE; fi
 go build -o "$stage/archive" scripts/archive.go
-for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 openbsd/amd64 netbsd/amd64; do
+for target in $DTEL_TARGETS; do
   export GOOS=${target%/*} GOARCH=${target#*/}
   go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}} {{.Dir}}{{end}}{{end}}' . > "$stage/deps"
   sort -u "$stage/deps" > "$stage/modules"
@@ -57,9 +62,11 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 op
   (cd "$stage" && ./archive dtel LICENSE README.md REFERENCE.md scripts/README.md testdata/jq/JQ-REPORT*.md THIRD_PARTY_NOTICES smoke.sh "$@") > "$out/$name.tar.gz"
 done
 cd "$out"
+set -- $DTEL_TARGETS
+expected=$#
 set -- dtel-*.tar.gz
-if [ "$#" -ne 7 ]; then
-  echo "unexpected archives in $out, use a clean output directory" >&2
+if [ "$#" -ne "$expected" ]; then
+  echo "expected $expected archives in $out, found $# - use a clean output directory" >&2
   exit 1
 fi
 if command -v sha256sum >/dev/null; then
