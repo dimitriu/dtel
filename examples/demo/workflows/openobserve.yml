@@ -14,7 +14,7 @@ name: dtel-demo-openobserve
 on: [push, workflow_dispatch]
 
 env:
-  DTEL_VERSION: v0.1.4
+  DTEL_VERSION: v0.1.5
   WORK: /tmp/dtel-demo
   DEMO_PIN: b189d0cdf759c926c6c15b8c91e4d8031e24c32e
   DEMO_SHA256: be208d7f11df497d04e4d1540c6264dbbdae7b90bace2a5a2a11647439b8deff

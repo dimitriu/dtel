@@ -13,7 +13,7 @@ name: dtel-demo-petclinic
 on: [push, workflow_dispatch]
 
 env:
-  DTEL_VERSION: v0.1.4
+  DTEL_VERSION: v0.1.5
   WORK: /tmp/dtel-demo
 
 jobs:
