@@ -1,0 +1,3 @@
+{"phase":"healthy","status":200,"expected":200,"trace_id":"cda8be8a5e9227e20fc91e5632d04ff2","span_id":"7aff1e006ca05c8e","correlation_id":"dtel-healthy-2a414fd4a27262a061e464b726ad2af8","traceparent":"00-cda8be8a5e9227e20fc91e5632d04ff2-8674e793cd2fede6-01"}
+{"phase":"outage","status":500,"expected":500,"trace_id":"f21dc6336d6d269b1b7b712675934bb2","span_id":"5684986262cb600f","correlation_id":"dtel-outage-2a414fd4a27262a061e464b726ad2af8","traceparent":"00-f21dc6336d6d269b1b7b712675934bb2-679459ed9b0742fd-01"}
+{"phase":"recovery","status":200,"expected":200,"trace_id":"1d145c4559baadf6869a32b0ed04776a","span_id":"a94bb4f3df7279b8","correlation_id":"dtel-recovery-2a414fd4a27262a061e464b726ad2af8","traceparent":"00-1d145c4559baadf6869a32b0ed04776a-99aa06d9b5ced6d1-01"}

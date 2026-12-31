@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+Date: Wed, 30 Dec 2026 16:11:48 GMT
+Server: Kestrel
+Transfer-Encoding: chunked
+X-Trace-Id: 93ac0a3deffa8483d4a2d6e7737a45c2
+X-Span-Id: a923c5bfe4e18831
+X-Correlation-Id: dtel-healthy-96a595a7dfe186621a1fcaab2bc720a0
+

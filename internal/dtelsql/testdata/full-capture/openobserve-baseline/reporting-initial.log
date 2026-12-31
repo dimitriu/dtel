@@ -1,0 +1,9 @@
+16:11:46.436 info: Startup[0] dotnet_demo-reporting-service (analytics) listening on http://localhost:6015 — 1 route(s)
+16:11:46.496 warn: Microsoft.AspNetCore.Hosting.Diagnostics[15] Overriding HTTP_PORTS '8080' and HTTPS_PORTS ''. Binding to values defined by URLS instead 'http://localhost:6015'.
+16:11:46.522 info: Microsoft.Hosting.Lifetime[14] Now listening on: http://localhost:6015
+16:11:46.524 info: Microsoft.Hosting.Lifetime[0] Application started. Press Ctrl+C to shut down.
+16:11:46.524 info: Microsoft.Hosting.Lifetime[0] Hosting environment: Production
+16:11:46.524 info: Microsoft.Hosting.Lifetime[0] Content root path: /work/build/
+16:11:46.721 info: dotnet_demo-reporting-service[0] => SpanId:fc5d1513b42fb527, TraceId:b9ee40fedefc11178cd6c126325d530e, ParentId:3e56f85323a27f67 => ConnectionId:0HNR6HUD5R5SC => RequestPath:/reports/build RequestId:0HNR6HUD5R5SC:00000001 => System.Collections.Generic.Dictionary`2[System.String,System.Object] BuildReport started
+16:11:46.876 info: dotnet_demo-reporting-service[0] => SpanId:fc5d1513b42fb527, TraceId:b9ee40fedefc11178cd6c126325d530e, ParentId:3e56f85323a27f67 => ConnectionId:0HNR6HUD5R5SC => RequestPath:/reports/build RequestId:0HNR6HUD5R5SC:00000001 => System.Collections.Generic.Dictionary`2[System.String,System.Object] BuildReport completed in 156.3ms
+16:11:46.913 info: Microsoft.Hosting.Lifetime[0] Application is shutting down...

@@ -1,0 +1,18 @@
+-- instance-presence.sql - service.instance.id presence diagnostic
+-- (card 40 wave 1, doc/22-full-capture-port-spec.md section D.3,
+-- "petclinic instance presence diagnostic").
+--
+-- Query text per spec section D.3. Counts the spans whose res object
+-- carries service.instance.id. No ? placeholders (unbound scan).
+--
+-- CAUTION (pinned by phase-logs-evidence.sql's header rule): this is a
+-- bare SELECT COUNT(*), which returns ONE row even at count zero -
+-- never use --nonempty on it to prove presence. Read the count from
+-- the query output (the card-40 tests pin the exact value).
+--
+-- Runs and expected counts (independently computed with zstd -dc + jq,
+-- spec D.1/D.3, re-verified for this wave):
+--   petclinic-selected     -> 276 (276/276 spans carry the key, single
+--                             value d1bab917-5549-448f-b7d7-e309db40f6b0)
+--   openobserve-incident   -> 23 (23/23 spans carry it in res)
+SELECT COUNT(*) FROM spans WHERE res('service.instance.id') IS NOT NULL

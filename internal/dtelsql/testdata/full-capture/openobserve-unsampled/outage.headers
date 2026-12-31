@@ -1,0 +1,12 @@
+HTTP/1.1 500 Internal Server Error
+Content-Type: application/json; charset=utf-8
+Date: Wed, 30 Dec 2026 16:11:48 GMT
+Server: Kestrel
+Cache-Control: no-cache,no-store
+Expires: -1
+Pragma: no-cache
+Transfer-Encoding: chunked
+X-Trace-Id: 2213c467ca57eefd8e3cd72099763df5
+X-Span-Id: 8785c906944add70
+X-Correlation-Id: dtel-outage-96a595a7dfe186621a1fcaab2bc720a0
+

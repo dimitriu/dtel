@@ -1,0 +1,36 @@
+{
+  "resourceSpans": [{
+    "resource": {
+      "attributes": [
+        {"key": "service.name", "value": {"stringValue": "checkout"}}
+      ]
+    },
+    "scopeSpans": [{
+      "scope": {"name": "billing"},
+      "spans": [
+        {
+          "name": "charge",
+          "traceId": "abcdef0123456789abcdef0123456789",
+          "spanId": "1234567890abcdef",
+          "kind": "SPAN_KIND_SERVER",
+          "startTimeUnixNano": "1797076800000000100",
+          "endTimeUnixNano": "1797076800000005000",
+          "status": {"code": "STATUS_CODE_ERROR", "message": "payment failed"},
+          "attributes": [
+            {"key": "amount", "value": {"doubleValue": 42.5}}
+          ]
+        },
+        {
+          "name": "refund",
+          "traceId": "abcdef0123456789abcdef0123456789",
+          "spanId": "1234567890abcdee",
+          "parentSpanId": "1234567890abcdef",
+          "kind": "SPAN_KIND_INTERNAL",
+          "startTimeUnixNano": "1797076800000006000",
+          "endTimeUnixNano": "1797076800000009000",
+          "status": {"code": "STATUS_CODE_OK"}
+        }
+      ]
+    }]
+  }]
+}
