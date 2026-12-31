@@ -12,7 +12,7 @@ Concepts
 | run | One execution of a wrapped command, or one `write`. Its data lives in a run directory named by a 32-digit hexadecimal ID. |
 | run directory | The directory holding one run: NDJSON row files, `report.json`, and optional side files such as markers, hook output and preserved OTLP requests. |
 | store | A directory of run directories. The default is `/tmp`; set `--store` or `DTEL_STORE` to keep a project's runs together. |
-| signal | One of `log`, `span` or `metric` — the three OpenTelemetry signal kinds dtel captures. |
+| signal | One of `log`, `span` or `metric` - the three OpenTelemetry signal kinds dtel captures. |
 | row | One NDJSON line: a single log record, span or metric data point, normalized for search. See [row formats](scripts/README.md#row-formats). |
 | report | The `report.json` of a run: the wrapped command's exit code, the capture state and the counts. `dtel report` prints it. |
 | capture state | `running` (a writer is active), `complete` (finished cleanly) or `incomplete` (failed, interrupted or abandoned). An incomplete run can still yield rows. |
@@ -99,8 +99,32 @@ Configuration options map to uppercase environment variables with the
 `DTEL_` prefix and underscores in place of hyphens, so `--service`
 overrides `DTEL_SERVICE`; use `--debug=false` to override
 `DTEL_DEBUG=true`. See `dtel --help` for the full mapping, including
-`DTEL_SUBMIT_ENDPOINT`, `DTEL_INPUT` and `DTEL_REGEXP`. Help and version
-are command-line only.
+`DTEL_SUBMIT_ENDPOINT`, `DTEL_INPUT` and `DTEL_REGEXP`. Help, version and
+notices are command-line only.
+
+SQL queries and assertions
+--------------------------
+
+Use `dtel sql query` to read one sealed run and `dtel sql assert` to check a
+query result. An assert mismatch exits 1. SQL usage, query and output errors
+exit 2.
+
+    dtel sql query -e 'SELECT row_order, sev FROM logs ORDER BY row_order' RUN
+    dtel sql assert --nonempty --require logs -e 'SELECT row_order FROM logs' RUN
+
+The first argument `sql` is always reserved for SQL dispatch. Use
+`dtel --regexp sql` to search for that pattern, or `dtel -- sql ARG ...` to
+execute a program named `sql`.
+
+Embedded notices
+----------------
+
+    dtel --notices
+
+The sole-argument form writes the complete embedded license and notice text to
+stdout. A returned error or short write exits 2. Other argument forms do not
+invoke this fast path. Each binary carries the deterministic seven-target
+union; release archives have no separate notice file.
 
 Live and incomplete runs
 ------------------------
@@ -257,12 +281,16 @@ a batch. `--from-batch` counts from 1 and overrides `DTEL_FROM_BATCH`.
 Local installation
 ------------------
 
-From a source checkout, use `go run . --help` to try the CLI. After
+From a source checkout, build the combined root to a private explicit path.
+This does not overwrite an existing `./dtel`. After
 [building or extracting the binary](README.md#build-and-install),
 install it for your user and check the version.
 
+    candidate=$(mktemp -d)
+    CGO_ENABLED=0 go build -o "$candidate/dtel" .
+    "$candidate/dtel" --help
     mkdir -p "$HOME/.local/bin"
-    install -m 755 dtel "$HOME/.local/bin/dtel"
+    install -m 755 "$candidate/dtel" "$HOME/.local/bin/dtel"
     export PATH="$HOME/.local/bin:$PATH"
     dtel --version
 

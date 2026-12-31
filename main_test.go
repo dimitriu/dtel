@@ -1315,6 +1315,8 @@ func TestInvalidCLI(t *testing.T) {
 	bad("unknown command", "sql", "arg")
 	bad("unknown command", "sql", "--version")
 	bad("not defined: -unknown", "--unknown")
+	bad("not defined: -notices", "--notices", "extra")
+	bad("not defined: -notices", "--notices=true")
 	bad("csv requires --fields", "csv")
 	bad("nonempty names", "csv", "--fields", "ts,,body", "-")
 	bad("surrounding whitespace", "csv", "--fields", "ts, body", "-")
@@ -1364,7 +1366,7 @@ func TestHelp(t *testing.T) {
 	}
 	for _, entry := range []string{
 		"-- PROGRAM [ARG ...]", "PATTERN", "sql", "slice", "csv", "write", "report", "stats", "submit",
-		"mark", "--traceparent", "--run-id ID", "--preserve-otlp", "--endpoint URL", "--from-batch N", "--follow", "--idle-timeout DURATION", "--hooks DIR", "--hook-timeout DURATION", "--report-file PATH", "--version",
+		"mark", "--traceparent", "--run-id ID", "--preserve-otlp", "--endpoint URL", "--from-batch N", "--follow", "--idle-timeout DURATION", "--hooks DIR", "--hook-timeout DURATION", "--report-file PATH", "--version", "--notices",
 		"--store ROOT", "--debug", "-h, --help", "-f, --input PATH",
 		"--signal LIST", "--service NAME", "--trace ID", "--from TIME", "--to TIME",
 		"--limit N", "--regexp PATTERN", "--fields LIST", "--format FORMAT",
@@ -1374,9 +1376,6 @@ func TestHelp(t *testing.T) {
 		if !found || strings.TrimSpace(line) == "" {
 			t.Errorf("missing help for %s", entry)
 		}
-	}
-	if strings.Contains(r.out, "--notices") {
-		t.Error("wave-1 help claims notices are implemented")
 	}
 	for _, args := range [][]string{{"-h"}, {"slice", "--help"}, {"csv", "--help"}, {"write", "--help"}} {
 		c.want("", r.out, args...)

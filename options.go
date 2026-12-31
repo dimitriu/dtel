@@ -56,6 +56,7 @@ Options
   --debug               Print diagnostics to stderr. Use --debug=false to
                         override DTEL_DEBUG=true.
   --version             Print the build version.
+  --notices             Print embedded license and notice texts.
   -h, --help            Print this help and exit.
 
 Input selection

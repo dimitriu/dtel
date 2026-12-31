@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/dimitriu/dtel/internal/dtelsql/cli"
+	"github.com/dimitriu/dtel/internal/notices"
 	"github.com/dimitriu/dtel/telemetry"
 )
 
@@ -67,6 +68,9 @@ func exitCode(err error) int {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer, diag *log.Logger) error {
+	if len(args) == 1 && args[0] == "--notices" {
+		return notices.Write(out)
+	}
 	o := &options{diag: diag}
 	if err := parse(args, o); err != nil {
 		return err

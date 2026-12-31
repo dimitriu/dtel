@@ -4,20 +4,20 @@ dtel captures the OpenTelemetry logs, spans and metrics of one command
 execution in a local directory, and queries them back later. It has two
 modes:
 
-* **Capture** — `dtel [CAPTURE OPTIONS] -- PROGRAM [ARG ...]` runs a
+* **Capture** - `dtel [CAPTURE OPTIONS] -- PROGRAM [ARG ...]` runs a
   program under a loopback OTLP/HTTP receiver, sets the endpoint and
   protocol for the program and its children, and stores the telemetry
   as NDJSON rows plus a report in a run directory.
-* **Query** — `dtel [OPTIONS] [PATTERN]` and the `stats`, `slice`,
+* **Query** - `dtel [OPTIONS] [PATTERN]` and the `stats`, `slice`,
   `csv`, `report`, `write`, `submit` and `mark` commands read those
-  rows back, from a run directory, a file, a store or stdin — in the
+  rows back, from a run directory, a file, a store or stdin - in the
   same shell, in CI, or on another machine.
 
 ```text
-your test ──OTLP/HTTP──▶ dtel receiver ──▶ run directory (NDJSON + report.json)
-    │                                                              │
-    └── stdout/stderr stay unchanged          dtel stats / slice / csv /
-                                                  report / write ──▶ analysis
+your test --OTLP/HTTP--> dtel receiver --> run directory (NDJSON + report.json)
+    |                                                              |
+    +-- stdout/stderr stay unchanged          dtel stats / slice / csv /
+                                                  report / write --> analysis
 ```
 
 New to dtel? [Try it in two minutes](#try-it-in-two-minutes), read the
@@ -26,10 +26,10 @@ New to dtel? [Try it in two minutes](#try-it-in-two-minutes), read the
 
 ## Try it in two minutes
 
-With dtel on PATH (see [Build and install](#build-and-install)), run
-the bundled demo: two simulated CI jobs that augment their test
-results with traces and metrics. It needs only Bash and jq — no JDK,
-.NET SDK, Docker or network:
+In a source checkout, with dtel on PATH (see
+[Build and install](#build-and-install)), run the bundled demo: two simulated
+CI jobs that augment their test results with traces and metrics. It needs only
+Bash and jq - no JDK, .NET SDK, Docker or network:
 
 ```sh
 ./examples/demo/demo.sh
@@ -172,6 +172,21 @@ published rows remain readable.
   databases. For [OTLP replay](REFERENCE.md#replay-and-retries), add
   `--preserve-otlp` before the command starts.
 
+## SQL and embedded notices
+
+The combined binary queries and asserts one sealed run through SQL. An assert
+mismatch exits 1; query, usage and output errors exit 2.
+
+```sh
+dtel sql query -e 'SELECT row_order, sev FROM logs ORDER BY row_order' RUN
+dtel sql assert --nonempty --require logs -e 'SELECT row_order FROM logs' RUN
+dtel --notices
+```
+
+`dtel --notices` writes the license and notice texts embedded in the binary.
+Each release archive contains exactly one executable named `dtel`; it has no
+separate notices, source, testdata, documentation or examples.
+
 ## Documentation
 
 | Read this | For |
@@ -189,20 +204,15 @@ published rows remain readable.
 for Linux or macOS on amd64 or arm64, or FreeBSD, OpenBSD or NetBSD on
 amd64. Put the binary on PATH. The binary runs without Go.
 
-With Go 1.26 or later, install the published CLI by tag. This installs
-only the binary. The [saved samples](examples/README.md) are in this
-checkout and in archives starting with v0.1.4.
+With Go 1.27 or later, build the combined binary from this checkout. Release
+archives contain only the binary; the [saved samples](examples/README.md)
+remain in the source checkout. Build in a private temporary directory so the
+command does not overwrite an existing `./dtel`.
 
 ```sh
-CGO_ENABLED=0 go install github.com/dimitriu/dtel@v0.1.5
-```
-
-From this checkout, build the binary and put it on PATH for this shell.
-
-```sh
-CGO_ENABLED=0 go build -o dtel .
-export PATH="$PWD:$PATH"
-dtel --version
+candidate=$(mktemp -d)
+CGO_ENABLED=0 go build -o "$candidate/dtel" .
+"$candidate/dtel" --version
 ```
 
 [Local installation](REFERENCE.md#local-installation)

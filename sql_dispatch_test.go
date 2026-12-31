@@ -41,6 +41,7 @@ func TestSQLDispatchUsageHelpAndVersion(t *testing.T) {
 		{"bare SQL", []string{"sql"}, "missing command"},
 		{"reserved SQL argument", []string{"sql", "arg"}, `unknown command "arg"`},
 		{"SQL version is usage", []string{"sql", "--version"}, `unknown command "--version"`},
+		{"SQL notices remain SQL", []string{"sql", "--notices"}, `unknown command "--notices"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := c.check(2, "", tc.args...)
@@ -174,5 +175,58 @@ esac
 	r = runSQLProgramWithPath(t, c, dir, "--", "sql", "term")
 	if r.code != 143 {
 		t.Fatalf("forced program signal changed: %+v", r)
+	}
+}
+
+func TestNoticesOutputAndFailures(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join("internal", "notices", "notices.txt"))
+	must(t, err)
+	newCLI(t).want("", string(want), "--notices")
+
+	t.Run("closed pipe EPIPE", func(t *testing.T) {
+		c := newCLI(t)
+		read, write, err := os.Pipe()
+		must(t, err)
+		must(t, read.Close())
+		defer closeForTest(t, write)
+		c.stdout = write
+		r := c.check(2, "", "--notices")
+		if !strings.Contains(r.diag, "broken pipe") && !strings.Contains(r.diag, "EPIPE") {
+			t.Fatalf("closed pipe did not return EPIPE: %+v", r)
+		}
+	})
+
+	t.Run("dev full", func(t *testing.T) {
+		full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+		if err != nil {
+			t.Skipf("/dev/full unavailable: %v", err)
+		}
+		defer closeForTest(t, full)
+		c := newCLI(t)
+		c.stdout = full
+		r := c.check(2, "", "--notices")
+		if !strings.Contains(r.diag, "no space left on device") && !strings.Contains(r.diag, "ENOSPC") {
+			t.Fatalf("/dev/full did not return ENOSPC: %+v", r)
+		}
+	})
+}
+
+func TestNoticesDispatchBoundaries(t *testing.T) {
+	c := newCLI(t)
+	noticeRow := strings.Replace(row, `"service":"pay"`, `"service":"--notices"`, 1)
+	if noticeRow == row {
+		t.Fatal("could not construct notices regexp fixture")
+	}
+	c.want(noticeRow, noticeRow+"\n", "--regexp", "--notices", "-f", "-")
+	c.want(noticeRow, noticeRow+"\n", "--regexp=--notices", "-f", "-")
+
+	dir := t.TempDir()
+	script := "#!/bin/sh\nprintf 'forced notices\\n'\n"
+	if err := os.WriteFile(filepath.Join(dir, "--notices"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := runSQLProgramWithPath(t, c, dir, "--", "--notices")
+	if r.code != 0 || r.out != "forced notices\n" {
+		t.Fatalf("forced --notices program invoked the fast path: %+v", r)
 	}
 }
