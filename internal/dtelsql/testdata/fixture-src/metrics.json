@@ -1,0 +1,59 @@
+{
+  "resourceMetrics": [{
+    "resource": {
+      "attributes": [
+        {"key": "service.name", "value": {"stringValue": "checkout"}}
+      ]
+    },
+    "scopeMetrics": [{
+      "scope": {"name": "billing"},
+      "metrics": [
+        {
+          "name": "orders",
+          "description": "Orders placed",
+          "unit": "1",
+          "gauge": {
+            "dataPoints": [
+              {"timeUnixNano": "1797076800000001000", "asInt": "9007199254740993"}
+            ]
+          }
+        },
+        {
+          "name": "payments.total",
+          "unit": "USD",
+          "sum": {
+            "dataPoints": [
+              {"timeUnixNano": "1797076800000001000", "asDouble": 42.5}
+            ],
+            "aggregationTemporality": "AGGREGATION_TEMPORALITY_CUMULATIVE",
+            "isMonotonic": true
+          }
+        },
+        {
+          "name": "conversion.ratio",
+          "gauge": {
+            "dataPoints": [
+              {"timeUnixNano": "1797076800000001000", "asDouble": "NaN"}
+            ]
+          }
+        },
+        {
+          "name": "payment.duration",
+          "unit": "s",
+          "histogram": {
+            "dataPoints": [
+              {
+                "timeUnixNano": "1797076800000001000",
+                "count": "3",
+                "sum": 0.9,
+                "bucketCounts": ["1", "2", "0"],
+                "explicitBounds": [0.1, 0.5]
+              }
+            ],
+            "aggregationTemporality": "AGGREGATION_TEMPORALITY_CUMULATIVE"
+          }
+        }
+      ]
+    }]
+  }]
+}

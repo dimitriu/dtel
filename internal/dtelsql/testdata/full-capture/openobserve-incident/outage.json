@@ -1,0 +1,1 @@
+{"title":"Internal Server Error","status":500,"detail":"Connection refused (localhost:6013)","instance":"/reports/build","service":"dotnet_demo-reporting-service","traceId":"f21dc6336d6d269b1b7b712675934bb2"}

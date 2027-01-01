@@ -1,0 +1,3 @@
+FROM docker.io/library/maven:3.10.3-eclipse-temurin-25
+RUN apt-get update && apt-get install -y --no-install-recommends curl jq && rm -rf /var/lib/apt/lists/*
+COPY dtel /usr/local/bin/dtel

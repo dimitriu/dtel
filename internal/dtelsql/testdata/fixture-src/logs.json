@@ -1,0 +1,41 @@
+{
+  "resourceLogs": [{
+    "resource": {
+      "attributes": [
+        {"key": "service.name", "value": {"stringValue": "checkout"}},
+        {"key": "host.name", "value": {"stringValue": "ci-runner-1"}}
+      ]
+    },
+    "scopeLogs": [{
+      "scope": {"name": "billing"},
+      "logRecords": [
+        {
+          "timeUnixNano": "1797076800000000001",
+          "severityText": "ERROR",
+          "severityNumber": 17,
+          "body": {"stringValue": "Payment timeout"},
+          "traceId": "abcdef0123456789abcdef0123456789",
+          "spanId": "1234567890abcdef",
+          "attributes": [
+            {"key": "attempt", "value": {"intValue": "9007199254740993"}},
+            {"key": "retry", "value": {"boolValue": true}}
+          ]
+        },
+        {
+          "timeUnixNano": "1797076800000000002",
+          "severityText": "INFO",
+          "severityNumber": 9,
+          "body": {"stringValue": "Payment retry scheduled"}
+        },
+        {
+          "timeUnixNano": "1797076800000000003",
+          "severityText": "ERROR",
+          "severityNumber": 17,
+          "body": {"stringValue": "Payment failed"},
+          "traceId": "abcdef0123456789abcdef0123456789",
+          "spanId": "1234567890abcdee"
+        }
+      ]
+    }]
+  }]
+}

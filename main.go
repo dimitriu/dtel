@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dimitriu/dtel/internal/dtelsql/cli"
+	"github.com/dimitriu/dtel/internal/notices"
 	"github.com/dimitriu/dtel/telemetry"
 )
 
@@ -27,6 +29,9 @@ func main() {
 			os.Exit(2)
 		}
 		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "sql" {
+		os.Exit(sqlcli.Main(context.Background(), os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	// Keep diagnostic writes to a closed pipe from terminating the wrapper.
 	// Notify leaves the default SIGPIPE disposition intact for exec.
@@ -63,6 +68,9 @@ func exitCode(err error) int {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer, diag *log.Logger) error {
+	if len(args) == 1 && args[0] == "--notices" {
+		return notices.Write(out)
+	}
 	o := &options{diag: diag}
 	if err := parse(args, o); err != nil {
 		return err

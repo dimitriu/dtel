@@ -1,0 +1,5 @@
+{"state":"running","logs":9,"spans":0,"metrics":41,"span_errors":0,"first_ts":"1798647107620300200","last_ts":"1798647108618768100"}
+{"state":"running","logs":25,"spans":0,"metrics":92,"span_errors":0,"first_ts":"1798647107620300200","last_ts":"1798647109583016500"}
+{"state":"running","logs":25,"spans":0,"metrics":133,"span_errors":0,"first_ts":"1798647107620300200","last_ts":"1798647109689819600"}
+{"state":"running","logs":34,"spans":0,"metrics":133,"span_errors":0,"first_ts":"1798647107620300200","last_ts":"1798647109689819600"}
+{"state":"complete","logs":34,"spans":0,"metrics":133,"span_errors":0,"first_ts":"1798647107620300200","last_ts":"1798647109689819600"}

@@ -1311,7 +1311,12 @@ func TestInvalidCLI(t *testing.T) {
 		}
 	}
 	bad("Usage")
+	bad("missing command", "sql")
+	bad("unknown command", "sql", "arg")
+	bad("unknown command", "sql", "--version")
 	bad("not defined: -unknown", "--unknown")
+	bad("not defined: -notices", "--notices", "extra")
+	bad("not defined: -notices", "--notices=true")
 	bad("csv requires --fields", "csv")
 	bad("nonempty names", "csv", "--fields", "ts,,body", "-")
 	bad("surrounding whitespace", "csv", "--fields", "ts, body", "-")
@@ -1360,8 +1365,8 @@ func TestHelp(t *testing.T) {
 		t.Fatal(r.diag)
 	}
 	for _, entry := range []string{
-		"-- PROGRAM [ARG ...]", "PATTERN", "slice", "csv", "write", "report", "stats", "submit",
-		"mark", "--traceparent", "--run-id ID", "--preserve-otlp", "--endpoint URL", "--from-batch N", "--follow", "--idle-timeout DURATION", "--hooks DIR", "--hook-timeout DURATION", "--report-file PATH", "--version",
+		"-- PROGRAM [ARG ...]", "PATTERN", "sql", "slice", "csv", "write", "report", "stats", "submit",
+		"mark", "--traceparent", "--run-id ID", "--preserve-otlp", "--endpoint URL", "--from-batch N", "--follow", "--idle-timeout DURATION", "--hooks DIR", "--hook-timeout DURATION", "--report-file PATH", "--version", "--notices",
 		"--store ROOT", "--debug", "-h, --help", "-f, --input PATH",
 		"--signal LIST", "--service NAME", "--trace ID", "--from TIME", "--to TIME",
 		"--limit N", "--regexp PATTERN", "--fields LIST", "--format FORMAT",

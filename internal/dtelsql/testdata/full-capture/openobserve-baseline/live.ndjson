@@ -1,0 +1,4 @@
+{"state":"running","logs":0,"spans":9,"metrics":0,"span_errors":0,"first_ts":"1798647106763730700","last_ts":"1798647106889388600"}
+{"state":"running","logs":9,"spans":9,"metrics":45,"span_errors":0,"first_ts":"1798647106440637800","last_ts":"1798647106963290900"}
+{"state":"running","logs":18,"spans":9,"metrics":87,"span_errors":0,"first_ts":"1798647106017695200","last_ts":"1798647107052708900"}
+{"state":"complete","logs":18,"spans":9,"metrics":87,"span_errors":0,"first_ts":"1798647106017695200","last_ts":"1798647107052708900"}

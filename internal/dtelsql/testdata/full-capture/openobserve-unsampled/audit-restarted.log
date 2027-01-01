@@ -1,0 +1,9 @@
+16:11:49.021 info: Startup[0] dotnet_demo-audit-service (platform) listening on http://localhost:6013 — 2 route(s)
+16:11:49.138 warn: Microsoft.AspNetCore.Hosting.Diagnostics[15] Overriding HTTP_PORTS '8080' and HTTPS_PORTS ''. Binding to values defined by URLS instead 'http://localhost:6013'.
+16:11:49.180 info: Microsoft.Hosting.Lifetime[14] Now listening on: http://localhost:6013
+16:11:49.182 info: Microsoft.Hosting.Lifetime[0] Application started. Press Ctrl+C to shut down.
+16:11:49.182 info: Microsoft.Hosting.Lifetime[0] Hosting environment: Production
+16:11:49.182 info: Microsoft.Hosting.Lifetime[0] Content root path: /work/build/
+16:11:49.479 info: dotnet_demo-audit-service[0] => SpanId:8e805695ab5a63de, TraceId:2f42c4b8d62cb145c364c92f431ff49e, ParentId:cdd26ff367191ed6 => ConnectionId:0HNR6HUDVDU27 => RequestPath:/audit/query RequestId:0HNR6HUDVDU27:00000001 => System.Collections.Generic.Dictionary`2[System.String,System.Object] QueryAudit started
+16:11:49.508 info: dotnet_demo-audit-service[0] => SpanId:8e805695ab5a63de, TraceId:2f42c4b8d62cb145c364c92f431ff49e, ParentId:cdd26ff367191ed6 => ConnectionId:0HNR6HUDVDU27 => RequestPath:/audit/query RequestId:0HNR6HUDVDU27:00000001 => System.Collections.Generic.Dictionary`2[System.String,System.Object] QueryAudit completed in 29.8ms
+16:11:49.663 info: Microsoft.Hosting.Lifetime[0] Application is shutting down...

@@ -58,6 +58,8 @@ jobs:
         # the maintainer's Apple Silicon mac (ssh mac) instead.
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    env:
+      SEMCONV_DIR: ${{ github.workspace }}/.ci/semantic-conventions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +67,43 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
+      - name: Check out pinned semantic conventions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: open-telemetry/semantic-conventions
+          ref: d48e1cefc817e186c912f3ef81f898259d273d22
+          path: .ci/semantic-conventions
+          persist-credentials: false
+      - name: Verify the semantic-conventions pin
+        run: test "$(git -C "$SEMCONV_DIR" rev-parse HEAD)" = d48e1cefc817e186c912f3ef81f898259d273d22
+      - name: Provision required SQL test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for tool in jq zstd bash cp; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing=1
+            fi
+          done
+          if [[ "$missing" -eq 1 ]]; then
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends jq zstd bash coreutils
+            elif [[ "$RUNNER_OS" == macOS ]]; then
+              brew install jq zstd bash coreutils
+            else
+              echo "unsupported runner OS: $RUNNER_OS" >&2
+              exit 1
+            fi
+          fi
+          for tool in jq zstd bash cp; do
+            command -v "$tool"
+          done
+      - name: Build the combined root for SQL tests
+        run: |
+          go build -o "$RUNNER_TEMP/dtel-combined" .
+          echo "DTEL_BIN=$RUNNER_TEMP/dtel-combined" >> "$GITHUB_ENV"
       - name: Check formatting
         run: |
           files=$(gofmt -l .)
@@ -78,11 +117,61 @@ jobs:
           tar -xzf "$RUNNER_TEMP/lint.tar.gz" -C "$RUNNER_TEMP" "$tool/golangci-lint"
           "$RUNNER_TEMP/$tool/golangci-lint" run --config .golangci.yml ./...
           "$RUNNER_TEMP/$tool/golangci-lint" run --config .golangci.yml scripts/archive.go
+          "$RUNNER_TEMP/$tool/golangci-lint" run --config .golangci.yml scripts/notices.go
+      - name: Compile default and testhooks SQL packages
+        run: |
+          go test -run '^$' ./...
+          go test -tags testhooks -run '^$' ./internal/dtelsql/...
+      - name: Run required SQL driver tests without skips
+        env:
+          DTEL_SQL_PARITY_STRICT: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/sql-driver-tests.log"
+          go test -count=1 -v -run '^(TestFix34FixtureGate|TestRoundTripFreshImport|TestRoundTripSemconvAttrNames)$' ./internal/dtelsql | tee "$log"
+          for test in TestFix34FixtureGate TestRoundTripFreshImport TestRoundTripSemconvAttrNames; do
+            grep -F -- "--- PASS: $test (" "$log"
+          done
+          if grep -E -- '--- SKIP:' "$log"; then
+            echo "required SQL driver tests must not skip" >&2
+            exit 1
+          fi
+      - name: Run required combined SQL CLI tests without skips
+        env:
+          DTEL_SQL_PARITY_STRICT: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/sql-cli-tests.log"
+          go test -count=1 -v -run '^(TestQueryGoldenNDJSON|TestAssertSummary|TestSubprocessExitMatrix|TestFix36SubprocessDefaultBuildIgnoresEnvVar)$' ./internal/dtelsql/cli | tee "$log"
+          for test in TestQueryGoldenNDJSON TestAssertSummary TestSubprocessExitMatrix TestFix36SubprocessDefaultBuildIgnoresEnvVar; do
+            grep -F -- "--- PASS: $test (" "$log"
+          done
+          if grep -E -- '--- SKIP:' "$log"; then
+            echo "required SQL CLI tests must not skip" >&2
+            exit 1
+          fi
+      - name: Run the focused testhooks positive control
+        env:
+          DTEL_SQL_PARITY_STRICT: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/sql-testhooks-tests.log"
+          go test -tags testhooks -count=1 -v -run '^TestFix36SubprocessCloseErrorExit2$' ./internal/dtelsql/cli | tee "$log"
+          grep -F -- '--- PASS: TestFix36SubprocessCloseErrorExit2 (' "$log"
+          if grep -E -- '--- SKIP:' "$log"; then
+            echo "the focused testhooks control must not skip" >&2
+            exit 1
+          fi
       - name: Test minimum Go version
         if: matrix.os == 'ubuntu-24.04'
         run: GOTOOLCHAIN=go$(awk '$1 == "go" {print $2}' go.mod) go test -count=1 ./...
       - run: go vet ./...
       - run: sh scripts/coverage.sh
+      - name: Run the separate SQL coverage profile
+        run: sh scripts/coverage.sh sql
       - run: go test -race -count=1 ./...
       - name: Fuzz NDJSON and protobuf
         if: matrix.os == 'ubuntu-24.04'
@@ -179,8 +268,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.os }}-${{ matrix.arch }}
     steps:
-      - if: matrix.bsd
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: matrix.bsd
@@ -202,7 +290,10 @@ jobs:
         if: ${{ !matrix.bsd }}
         run: |
           command -v curl
-          sh package/smoke.sh ./package/dtel "$VERSION"
+          command -v cmp
+          ./package/dtel --notices > "$RUNNER_TEMP/notices"
+          cmp internal/notices/notices.txt "$RUNNER_TEMP/notices"
+          sh scripts/smoke.sh ./package/dtel "$VERSION"
       - name: Cross-compile the CLI tests
         if: matrix.bsd
         env:
@@ -226,7 +317,10 @@ jobs:
           set -eu
           uname -smr
           command -v curl
-          sh package/smoke.sh ./package/dtel "$VERSION"
+          command -v cmp
+          ./package/dtel --notices > notices.actual
+          cmp internal/notices/notices.txt notices.actual
+          sh scripts/smoke.sh ./package/dtel "$VERSION"
           if ! "$PWD/dtel.test" -test.v -test.timeout=12m > cli.log 2>&1; then
             cat cli.log
             exit 1

@@ -17,11 +17,12 @@ import (
 	"github.com/dimitriu/dtel/telemetry"
 )
 
-const usage = `dtel — Disposable telemetry
+const usage = `dtel - Disposable telemetry
 
 Usage
   dtel [CAPTURE OPTIONS] -- PROGRAM [ARG ...]
   dtel [OPTIONS] [PATTERN]
+  dtel sql {query|assert} [OPTIONS] RUN
   dtel mark [--trace ID] [--traceparent] NAME
   dtel submit --endpoint URL [--from-batch N] DIR
   dtel [OPTIONS] report [DIR]
@@ -35,6 +36,7 @@ Commands
                         Without --, a path starting with /, ./ or ../ or a
                         program name followed by arguments also runs a
                         program. Built-in commands take precedence.
+  sql                   Query or assert one sealed run through SQL.
   PATTERN               Search NDJSON lines with a Go regular expression.
                         Omit the pattern to select by filters or inputs.
   mark                  Record a named boundary inside the current run.
@@ -54,6 +56,7 @@ Options
   --debug               Print diagnostics to stderr. Use --debug=false to
                         override DTEL_DEBUG=true.
   --version             Print the build version.
+  --notices             Print embedded license and notice texts.
   -h, --help            Print this help and exit.
 
 Input selection
